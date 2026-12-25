@@ -9,6 +9,7 @@ Permanent rules:
 Modes:
 - smoke       : ~2-min verification (real 512-step/10-ep BC + u00000 + 4 MAPPO updates + u0004 eval)
 - bc-ablation : ~2.5-min BC-only ablation (3 main demo-distribution arms + 2 isolated eval diagnostic controls)
+- bc-v33      : ~2-min v3.3 expert floor (Brawler & 4p RuleBot) + BC coverage/phase2/ff1.0 (Brawler vs 4p)
 - dual-slot1  : Stage A BC -> Parallel T4 x2 (arm_a_v3_ctrl Control + arm_b_v3_klbc Baker VPT KL-to-BC)
 - dual-slot2  : Stage A BC -> Parallel T4 x2 (arm_c_v3_critic Ortho+Unclipped VF + arm_d_v3_gradacc Full-Batch)
 - train       : Custom single-GPU run
@@ -78,6 +79,45 @@ def kaggle_req(
 
 
 def _execution_waves(args: argparse.Namespace) -> List[List[Tuple[str, str]]]:
+    if args.mode == "bc-v33":
+        eval_base = "--seed 42 --bc-seed 7001 --num-envs 32 --rollout-steps 64 --eval-seeds 4 --eval-batch-size 16"
+        bc_base = (
+            "--seed 42 --bc-seed 7001 --num-envs 32 --rollout-steps 64 --gamma 0.997 "
+            "--bc-steps 512 --bc-epochs 10 --bc-phase-id 2.0 --bc-ff-weight 1.0 --draw-penalty 0.30 "
+            "--eval-seeds 4 --eval-batch-size 16 --bc-only"
+        )
+        return [
+            # Wave 1: RuleBot Expert Floor (Brawler & 4p) on official deterministic phase2/ff1.0 eval
+            [
+                (
+                    "expert_floor_brawler",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 {eval_base} "
+                    "--eval-rulebot-expert 1 "
+                    "--registry-dir /kaggle/working/m4_expert_floor_brawler",
+                ),
+                (
+                    "expert_floor_4p",
+                    f"python3 training/train_m4_kaggle.py --device cuda:1 {eval_base} "
+                    "--eval-rulebot-expert 1,2,3,4 "
+                    "--registry-dir /kaggle/working/m4_expert_floor_4p",
+                ),
+            ],
+            # Wave 2: BC Brawler-only vs 4p with tick-0 3x3 map*comp coverage + phase2/ff1.0, official det eval
+            [
+                (
+                    "bc_v33_brawler",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 {bc_base} "
+                    "--bc-personalities 1 "
+                    "--registry-dir /kaggle/working/m4_bc_v33_brawler",
+                ),
+                (
+                    "bc_v33_4p",
+                    f"python3 training/train_m4_kaggle.py --device cuda:1 {bc_base} "
+                    "--bc-personalities 1,2,3,4 "
+                    "--registry-dir /kaggle/working/m4_bc_v33_4p",
+                ),
+            ],
+        ]
     if args.mode == "bc-ablation":
         bc_base = (
             "--seed 42 --bc-seed 7001 --num-envs 32 --rollout-steps 64 --gamma 0.997 "
@@ -334,6 +374,7 @@ for reg_dir in sorted(pathlib.Path("/kaggle/working").glob("m4_*")):
         "fire": ba.get("fire_utilization_rate"),
         "stuck": ba.get("stuck_step_rate"),
         "ammo0": ba.get("disabled_by_ammo_count"),
+        "actor_mode": gm.get("eval_actor_mode"),
         "eval_det": gm.get("eval_deterministic"),
         "eval_ph": gm.get("eval_phase_id"),
         "eval_ff": gm.get("eval_ff_weight"),
@@ -390,7 +431,7 @@ def extract_live_telemetry_lines(log_text: str) -> List[str]:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Push & live-poll TankVex M4 Kaggle GPU T4 x2 job from Termux (v3.2)")
-    p.add_argument("--mode", choices=["smoke", "bc-ablation", "dual-slot1", "dual-slot2", "train"], default="smoke")
+    p.add_argument("--mode", choices=["smoke", "bc-ablation", "bc-v33", "dual-slot1", "dual-slot2", "train"], default="smoke")
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--gamma", type=float, default=0.997)
@@ -412,6 +453,7 @@ def main() -> None:
     title_map = {
         "smoke": "TankVex M4 Smoke GPU",
         "bc-ablation": "TankVex M4 BC Ablation GPU",
+        "bc-v33": "TankVex M4 BC v33 GPU",
         "dual-slot1": "TankVex M4 Dual Slot1 GPU",
         "dual-slot2": "TankVex M4 Dual Slot2 GPU",
         "train": "TankVex M4 Train GPU",

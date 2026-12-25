@@ -223,7 +223,7 @@ def run_mirrored_match(
 @torch.no_grad()
 def _run_batched_matches(
     vec: TankVexVecEnv,
-    actor: TankActorNet,
+    actor: Optional[TankActorNet],
     device: torch.device,
     match_specs: Sequence[Dict[str, Any]],
     n_per_team: int,
@@ -265,7 +265,11 @@ def _run_batched_matches(
         my_idx_list.append(_team_tank_indices(n_per_team, actor_team))
         opp_idx_list.append(_team_tank_indices(n_per_team, 1 - actor_team))
 
-    h_my = torch.zeros((m, n_per_team, actor.hidden_dim), dtype=torch.float32, device=device)
+    h_my = (
+        torch.zeros((m, n_per_team, actor.hidden_dim), dtype=torch.float32, device=device)
+        if actor is not None
+        else None
+    )
     h_opp = (
         torch.zeros((m, n_per_team, opponent_actor.hidden_dim), dtype=torch.float32, device=device)
         if opponent_actor is not None
@@ -287,11 +291,15 @@ def _run_batched_matches(
         k_act = len(active_slots)
         slot_tensor = torch.as_tensor(active_slots, dtype=torch.long, device=device)
 
-        my_batch = _stack_active_obs_to_torch(obs_list, my_idx_list, active_slots, device)
-        h_my_in = h_my.index_select(0, slot_tensor).reshape(k_act * n_per_team, actor.hidden_dim)
-        my_act, _, _, h_my_next = sample_masked_actions(actor, my_batch, h_my_in, deterministic=deterministic)
-        my_act_np = my_act.cpu().numpy().astype(np.uint8).reshape(k_act, n_per_team, 4)
-        h_my.index_copy_(0, slot_tensor, h_my_next.reshape(k_act, n_per_team, actor.hidden_dim))
+        my_act_np = None
+        if actor is not None and h_my is not None:
+            my_batch = _stack_active_obs_to_torch(obs_list, my_idx_list, active_slots, device)
+            h_my_in = h_my.index_select(0, slot_tensor).reshape(k_act * n_per_team, actor.hidden_dim)
+            my_act, _, _, h_my_next = sample_masked_actions(
+                actor, my_batch, h_my_in, deterministic=deterministic
+            )
+            my_act_np = my_act.cpu().numpy().astype(np.uint8).reshape(k_act, n_per_team, 4)
+            h_my.index_copy_(0, slot_tensor, h_my_next.reshape(k_act, n_per_team, actor.hidden_dim))
 
         opp_act_np = None
         if opponent_actor is not None and h_opp is not None:
@@ -321,7 +329,11 @@ def _run_batched_matches(
                 assert opp_act_np is not None
                 actions[opp_idx] = opp_act_np[pos]
 
-            slot_my_act = my_act_np[pos]
+            if my_act_np is not None:
+                slot_my_act = my_act_np[pos]
+            else:
+                rb_my_p = int(spec["actor_rule_bot_personality"])
+                slot_my_act = vec.envs[i].rule_bot_actions(personality_mode=rb_my_p)[my_idx].copy()
             actions[my_idx] = slot_my_act
 
             for local_k, tid in enumerate(my_idx):
@@ -390,7 +402,7 @@ def _run_batched_matches(
 
 
 def evaluate_gauntlet(
-    actor: TankActorNet,
+    actor: Optional[TankActorNet],
     device: torch.device,
     seeds: Sequence[int] = (1001, 1002, 1003, 1004),
     n_per_team: int = 2,
@@ -400,28 +412,36 @@ def evaluate_gauntlet(
     deterministic: bool = True,
     phase_id: float = 2.0,
     ff_weight: float = 1.0,
+    rule_bot_personalities: Optional[Sequence[int]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
     """Runs full mirrored 4-personality mini-gauntlet + returns (metrics, behavior_audit, replays)."""
-    actor.eval()
+    rb_tuple = tuple(int(x) for x in rule_bot_personalities) if rule_bot_personalities else None
+    if rb_tuple is None and actor is None:
+        raise ValueError("evaluate_gauntlet requires `actor` unless `rule_bot_personalities` is provided")
+    eval_actor = None if rb_tuple is not None else actor
+    if eval_actor is not None:
+        eval_actor.eval()
     if opponent_actor is not None:
         opponent_actor.eval()
 
     rule_specs: List[Dict[str, Any]] = []
-    for p_name, p_id in PERSONALITIES.items():
+    for pi, (p_name, p_id) in enumerate(PERSONALITIES.items()):
         for si, seed in enumerate(seeds):
             comp_mode, _ = comps[si % len(comps)]
             map_id = si % 3
+            rb_my_p = rb_tuple[(pi + si) % len(rb_tuple)] if rb_tuple is not None else None
             for side in (0, 1):
-                rule_specs.append(
-                    {
-                        "p_name": p_name,
-                        "opponent_personality": p_id,
-                        "seed": seed,
-                        "map_id": map_id,
-                        "comp_mode": comp_mode,
-                        "actor_team": side,
-                    }
-                )
+                spec_row: Dict[str, Any] = {
+                    "p_name": p_name,
+                    "opponent_personality": p_id,
+                    "seed": seed,
+                    "map_id": map_id,
+                    "comp_mode": comp_mode,
+                    "actor_team": side,
+                }
+                if rb_my_p is not None:
+                    spec_row["actor_rule_bot_personality"] = rb_my_p
+                rule_specs.append(spec_row)
 
     champ_specs: List[Dict[str, Any]] = []
     if opponent_actor is not None:
@@ -466,7 +486,7 @@ def evaluate_gauntlet(
             chunk = rule_specs[start : start + vec_n]
             chunk_res = _run_batched_matches(
                 vec=vec,
-                actor=actor,
+                actor=eval_actor,
                 device=device,
                 match_specs=chunk,
                 n_per_team=n_per_team,
@@ -512,7 +532,7 @@ def evaluate_gauntlet(
                     )
 
         prev_champ_wr: Optional[float] = None
-        if opponent_actor is not None and champ_specs:
+        if opponent_actor is not None and eval_actor is not None and champ_specs:
             cw = 0.0
             cg = 0
             for start in range(0, len(champ_specs), vec_n):
@@ -558,6 +578,9 @@ def evaluate_gauntlet(
         "timeout_rate": tot_timeouts / max(1, tot_games),
         "avg_duration_s": tot_dur / max(1, tot_games),
         "vs_prev_champion_win_rate": prev_champ_wr,
+        "eval_actor_mode": (
+            f"rule_bot_{','.join(str(x) for x in rb_tuple)}" if rb_tuple is not None else "neural_actor"
+        ),
         "eval_deterministic": bool(deterministic),
         "eval_phase_id": float(phase_id),
         "eval_ff_weight": float(ff_weight),

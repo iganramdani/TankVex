@@ -220,6 +220,8 @@ def collect_bc_demos(
     cfg: MAPPOConfig,
     my_slots: np.ndarray,
     bc_personalities: Tuple[int, ...] = (1, 2, 3, 4),
+    bc_phase_id: float = 2.0,
+    bc_ff_weight: float = 1.0,
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
     """Collects mirrored Team 0/1 fog-safe RuleBot demos from `bc_personalities` vs 4-personality opps."""
     steps = cfg.bc_steps
@@ -245,14 +247,21 @@ def collect_bc_demos(
     demo_p = [int(bc_personalities[i % len(bc_personalities)]) for i in range(e_n)]
     opp_p = [1 + ((i + 1) % 4) for i in range(e_n)]
     seeds = [int(cfg.bc_seed * 1000 + i) for i in range(e_n)]
-    obs, _ = vec.reset(
-        seeds=seeds,
-        comp_mode=HET_2V2_COMPS[0][0],
-        n_per_team=n_a,
-        phase_id=1.0,
-        ff_weight=cfg.ff_weight,
-        opponent="bc_rule_bot_4p_mix",
-    )
+    init_obs_list: List[Dict[str, np.ndarray]] = []
+    for ei, env in enumerate(vec.envs):
+        init_map_id = ei % 3
+        init_comp_mode = HET_2V2_COMPS[(ei // 3) % len(HET_2V2_COMPS)][0]
+        ob_i, _ = env.reset(
+            seed=seeds[ei],
+            map_id=init_map_id,
+            comp_mode=init_comp_mode,
+            n_per_team=n_a,
+            phase_id=bc_phase_id,
+            ff_weight=bc_ff_weight,
+            opponent=f"bc_rule_bot_{opp_p[ei]}",
+        )
+        init_obs_list.append(ob_i)
+    obs = {k: np.stack([o[k] for o in init_obs_list], axis=0) for k in init_obs_list[0]}
 
     for t in range(steps):
         s_v, ter, a_t, a_m, e_t, e_m, g_v, am = slice_team_obs(obs, my_slots)
@@ -287,8 +296,8 @@ def collect_bc_demos(
                     map_id=int(rng.integers(0, 3)),
                     comp_mode=comp_mode,
                     n_per_team=n_a,
-                    phase_id=1.0,
-                    ff_weight=cfg.ff_weight,
+                    phase_id=bc_phase_id,
+                    ff_weight=bc_ff_weight,
                     opponent=f"bc_rule_bot_{opp_p[ei]}",
                 )
                 for k in next_obs:
@@ -329,6 +338,9 @@ def write_run_manifest(
         "fail_fast_gates": bool(getattr(args, "fail_fast_gates", False)),
         "bc_only": bool(getattr(args, "bc_only", False)),
         "bc_personalities": getattr(args, "bc_personalities", "1,2,3,4"),
+        "bc_phase_id": float(getattr(args, "bc_phase_id", 2.0)),
+        "bc_ff_weight": float(getattr(args, "bc_ff_weight", 1.0)),
+        "eval_rulebot_expert": getattr(args, "eval_rulebot_expert", None),
         "eval_stochastic": bool(getattr(args, "eval_stochastic", False)),
         "eval_phase_id": float(getattr(args, "eval_phase_id", 2.0)),
         "eval_ff_weight": float(getattr(args, "eval_ff_weight", 1.0)),
@@ -409,20 +421,22 @@ def run_and_register_gauntlet(
     args: argparse.Namespace,
     trajectory_rows: List[str],
     last_stats: Optional[Dict[str, float]] = None,
+    rule_bot_personalities: Optional[Tuple[int, ...]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Path]:
     prev_champ: Optional[TankActorNet] = None
-    champ_path = registry.latest_champion_weights()
-    if champ_path is not None:
-        prev_champ = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
-        c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
-        prev_champ.load_state_dict(c_state["actor"])
+    if rule_bot_personalities is None:
+        champ_path = registry.latest_champion_weights()
+        if champ_path is not None:
+            prev_champ = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
+            c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
+            prev_champ.load_state_dict(c_state["actor"])
 
     eval_det = not bool(getattr(args, "eval_stochastic", False))
     eval_ph = float(getattr(args, "eval_phase_id", 2.0))
     eval_ff = float(getattr(args, "eval_ff_weight", 1.0))
     t_g = time.perf_counter()
     metrics, audit, replays = evaluate_gauntlet(
-        actor=trainer.actor,
+        actor=None if rule_bot_personalities is not None else trainer.actor,
         device=device,
         seeds=tuple(range(1001, 1001 + args.eval_seeds)),
         n_per_team=cfg.n_per_team,
@@ -431,16 +445,27 @@ def run_and_register_gauntlet(
         deterministic=eval_det,
         phase_id=eval_ph,
         ff_weight=eval_ff,
+        rule_bot_personalities=rule_bot_personalities,
     )
     gauntlet_s = time.perf_counter() - t_g
     gate = evaluate_promotion_gate(
         metrics,
         prev_champion_wr=metrics["vs_prev_champion_win_rate"],
     )
-    ckpt_id = f"m4_u{int(update_step):05d}_{sim_commit}"
+    if rule_bot_personalities is not None:
+        gate["promoted"] = False
+        rb_tag = "".join(str(x) for x in rule_bot_personalities)
+        ckpt_id = f"m4_expert_rb{rb_tag}_{sim_commit}"
+        reg_state: Dict[str, Any] = {
+            "eval_actor_mode": metrics["eval_actor_mode"],
+            "rule_bot_personalities": list(rule_bot_personalities),
+        }
+    else:
+        ckpt_id = f"m4_u{int(update_step):05d}_{sim_commit}"
+        reg_state = trainer.state_dict()
     manifest_path = registry.register(
         ckpt_id=ckpt_id,
-        trainer_state=trainer.state_dict(),
+        trainer_state=reg_state,
         sim_commit=sim_commit,
         abi_version=EXPECTED_ABI_VERSION,
         obs_schema_version=EXPECTED_OBS_SCHEMA_VERSION,
@@ -542,6 +567,23 @@ def train_m4(args: argparse.Namespace) -> None:
     last_stats: Optional[Dict[str, float]] = None
 
     try:
+        if args.eval_rulebot_expert is not None:
+            rb_expert = parse_bc_personalities(args.eval_rulebot_expert)
+            run_and_register_gauntlet(
+                0,
+                trainer,
+                cfg,
+                device,
+                registry,
+                sim_commit,
+                args,
+                trajectory_rows,
+                None,
+                rule_bot_personalities=rb_expert,
+            )
+            _print_trajectory_summary(trajectory_rows)
+            return
+
         if args.load_bc_ckpt is not None and args.resume is None:
             bc_path = Path(args.load_bc_ckpt)
             if not bc_path.is_file():
@@ -573,7 +615,12 @@ def train_m4(args: argparse.Namespace) -> None:
             bc_p_str = ",".join(str(x) for x in bc_personalities)
             t_bc = time.perf_counter()
             bc_obs, bc_acts, bc_dones = collect_bc_demos(
-                vec, cfg, my_slots, bc_personalities=bc_personalities
+                vec,
+                cfg,
+                my_slots,
+                bc_personalities=bc_personalities,
+                bc_phase_id=args.bc_phase_id,
+                bc_ff_weight=args.bc_ff_weight,
             )
             bc_stats = bc_train_on_buffer(
                 actor=trainer.actor,
@@ -592,7 +639,8 @@ def train_m4(args: argparse.Namespace) -> None:
             bc_wall_s = time.perf_counter() - t_bc
             print(
                 f"M4_BC_WARMSTART steps={cfg.bc_steps} epochs={cfg.bc_epochs} seed={cfg.bc_seed} "
-                f"bc_p={bc_p_str} mirror=1 kl_bc_anchor={int(trainer.bc_actor is not None)} "
+                f"bc_p={bc_p_str} bc_ph={args.bc_phase_id:.1f} bc_ff={args.bc_ff_weight:.1f} "
+                f"mirror=1 kl_bc_anchor={int(trainer.bc_actor is not None)} "
                 f"loss_init={bc_stats['bc_loss_init']:.4f} "
                 f"loss_final={bc_stats['bc_loss_final']:.4f} "
                 f"acc_move={bc_stats['bc_acc_move']:.3f} "
@@ -875,6 +923,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-stochastic", action="store_true")
     p.add_argument("--eval-phase-id", type=float, default=2.0)
     p.add_argument("--eval-ff-weight", type=float, default=1.0)
+    # v3.3 RuleBot expert floor + BC phase/ff alignment
+    p.add_argument("--bc-phase-id", type=float, default=2.0)
+    p.add_argument("--bc-ff-weight", type=float, default=1.0)
+    p.add_argument("--eval-rulebot-expert", type=str, default=None)
     return p.parse_args()
 
 

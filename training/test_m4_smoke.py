@@ -708,6 +708,18 @@ def test_v3_1_live_ffi_bc_and_mappo() -> None:
         )
         assert 0.0 <= metrics["aggregate_win_rate"] <= 1.0
         assert 0.0 <= audit["stuck_step_rate"] <= 1.0
+
+        rb_metrics, rb_audit, _ = evaluate_gauntlet(
+            actor=None,
+            device=device,
+            seeds=(1001,),
+            n_per_team=cfg.n_per_team,
+            batch_size=4,
+            rule_bot_personalities=(1,),
+        )
+        assert rb_metrics["eval_actor_mode"] == "rule_bot_1"
+        assert 0.0 <= rb_metrics["aggregate_win_rate"] <= 1.0
+        assert 0.0 <= rb_audit["stuck_step_rate"] <= 1.0
     finally:
         vec.close()
 
@@ -780,6 +792,116 @@ def test_v3_2_bc_personalities_and_eval_controls() -> None:
     assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 
+def test_v3_3_expert_floor_and_bc_coverage() -> None:
+    """Catching test: v3.3 tick-0 3x3 map*comp coverage, BC phase2/ff1.0, RuleBot expert floor & bc-v33."""
+    import ast
+    import inspect
+    from training.eval_gauntlet import HET_2V2_COMPS, evaluate_gauntlet
+    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
+    from training.train_m4_kaggle import (
+        ACTION_MASK_DIM,
+        ALLY_TOKEN_DIM,
+        ENEMY_TOKEN_DIM,
+        GLOBAL_DIM,
+        MAX_ALLY_SLOTS,
+        MAX_ENEMY_SLOTS,
+        SELF_DIM,
+        TERRAIN_DIM,
+        collect_bc_demos,
+    )
+
+    # 1) Verify collect_bc_demos spreads all 9 (map_id, comp_mode) pairs at tick 0 with phase_id=2.0, ff_weight=1.0
+    reset_log: List[Tuple[int, int, float, float]] = []
+
+    def _dummy_obs() -> Dict[str, np.ndarray]:
+        return {
+            "self_vec": np.zeros((20, SELF_DIM), dtype=np.float32),
+            "terrain": np.zeros((20, TERRAIN_DIM), dtype=np.float32),
+            "ally_tokens": np.zeros((20, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM), dtype=np.float32),
+            "ally_mask": np.zeros((20, MAX_ALLY_SLOTS), dtype=np.uint8),
+            "enemy_tokens": np.zeros((20, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM), dtype=np.float32),
+            "enemy_mask": np.zeros((20, MAX_ENEMY_SLOTS), dtype=np.uint8),
+            "global_vec": np.zeros((20, GLOBAL_DIM), dtype=np.float32),
+            "action_masks": np.ones((20, ACTION_MASK_DIM), dtype=np.uint8),
+        }
+
+    class _FakeEnv:
+        def reset(self, *, seed, map_id, comp_mode, n_per_team, phase_id, ff_weight, opponent):
+            reset_log.append((int(map_id), int(comp_mode), float(phase_id), float(ff_weight)))
+            return _dummy_obs(), {}
+
+        def rule_bot_actions(self, personality_mode=1):
+            return np.zeros((20, 4), dtype=np.uint8)
+
+    class _FakeVec:
+        def __init__(self, n: int):
+            self.envs = [_FakeEnv() for _ in range(n)]
+
+        def step(self, full_actions, ticks_per_step=6):
+            obs = {k: np.stack([_dummy_obs()[k] for _ in self.envs], axis=0) for k in _dummy_obs()}
+            dones = np.zeros((len(self.envs),), dtype=np.bool_)
+            dones[0] = True
+            return obs, {}, dones, [{} for _ in self.envs]
+
+    cfg = MAPPOConfig(num_envs=9, n_per_team=2, bc_steps=2, bc_seed=7001, ff_weight=0.5)
+    _, my_slots, _ = build_team_slots(9, 2, mirror_teams=True)
+    collect_bc_demos(_FakeVec(9), cfg, my_slots, bc_personalities=(1,), bc_phase_id=2.0, bc_ff_weight=1.0)
+    init_pairs = {(m, c) for m, c, _, _ in reset_log[:9]}
+    expected_pairs = {(m, c) for m in (0, 1, 2) for c, _ in HET_2V2_COMPS}
+    assert init_pairs == expected_pairs, f"Tick-0 BC coverage mismatch: {init_pairs} != {expected_pairs}"
+    assert all(ph == 2.0 and ff == 1.0 for _, _, ph, ff in reset_log), f"BC phase/ff mismatch: {reset_log}"
+
+    # 2) Verify evaluate_gauntlet signature + MAPPO untouched (phase_id=1.0, ff_weight=cfg.ff_weight)
+    sig = inspect.signature(evaluate_gauntlet)
+    assert "rule_bot_personalities" in sig.parameters
+    assert sig.parameters["rule_bot_personalities"].default is None
+    train_src = (REPO_ROOT / "training" / "train_m4_kaggle.py").read_text(encoding="utf-8")
+    assert 'opponent="rule_bot_4p_mix"' in train_src
+
+    # 3) Verify bc-v33 launcher waves & syntax
+    ns = argparse.Namespace(
+        mode="bc-v33",
+        num_envs=32,
+        rollout_steps=256,
+        gamma=0.997,
+        bc_steps=1536,
+        bc_epochs=15,
+        draw_penalty=0.30,
+        actor_lr=1e-4,
+        critic_lr=5e-4,
+        entropy_start=0.01,
+        entropy_end=0.003,
+        warmup_updates=15,
+        total_updates=150,
+        eval_every=50,
+        eval_seeds=8,
+        no_fail_fast_gates=False,
+        dry_run=True,
+    )
+    waves = _execution_waves(ns)
+    assert len(waves) == 2
+    flat_arms = [arm for w in waves for arm in w]
+    names = [n for n, _ in flat_arms]
+    assert names == [
+        "expert_floor_brawler",
+        "expert_floor_4p",
+        "bc_v33_brawler",
+        "bc_v33_4p",
+    ], names
+    cmd_map = dict(flat_arms)
+    assert "--eval-rulebot-expert 1 " in cmd_map["expert_floor_brawler"]
+    assert "--eval-rulebot-expert 1,2,3,4 " in cmd_map["expert_floor_4p"]
+    assert "--bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd_map["bc_v33_brawler"]
+    assert "--bc-personalities 1 " in cmd_map["bc_v33_brawler"]
+    assert "--bc-personalities 1,2,3,4 " in cmd_map["bc_v33_4p"]
+    assert "--eval-stochastic" not in cmd_map["bc_v33_brawler"]
+    assert "--eval-stochastic" not in cmd_map["bc_v33_4p"]
+
+    remote_code = build_remote_script(ns)
+    ast.parse(remote_code)
+    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -797,6 +919,7 @@ def main() -> None:
     test_v3_1_bc_illegal_target_masking()
     test_v3_1_fail_fast_gates_and_manifest()
     test_v3_2_bc_personalities_and_eval_controls()
+    test_v3_3_expert_floor_and_bc_coverage()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -812,7 +935,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 
