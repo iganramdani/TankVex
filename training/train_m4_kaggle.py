@@ -2,10 +2,13 @@
 
 Features:
 - Fail-fast C ABI shared library check (builds `tank_ffi` if cargo is present; no silent fallback)
+- Optional short Behavioral Cloning (BC) warm-start from 4 fog-safe RuleBots as weight initialization
+  only (BC loss = 0 during MAPPO; demo seed & config recorded in immutable registry)
+- Training-only timeout draw penalty (`--draw-penalty`, default 0.35; official gauntlet draw stays 0.0)
 - Heterogeneous 2v2 curriculum against 4 RuleBot personalities with mirrored sides
 - Decomposed reward logging (`r_win`, `r_hp`, `r_ff`, `r_total`) + `env_steps_s` & `gauntlet_s`
 - Dual-Arm hyperparam CLI knobs (`--actor-lr`, `--critic-lr`, `--entropy-start`, `--entropy-end`,
-  `--ff-weight`, `--eval-batch-size`, `--autosave-every`)
+  `--ff-weight`, `--draw-penalty`, `--bc-steps`, `--bc-epochs`, `--eval-batch-size`, `--autosave-every`)
 - Resume from immutable checkpoint (`--resume`)
 - Periodic vectorized 4-personality mini-gauntlet eval, immutable registry write, & lazy ONNX export
 """
@@ -17,7 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -43,9 +46,21 @@ from training.mappo import (  # noqa: E402
     MAPPOConfig,
     MAPPOTrainer,
     RolloutBuffer,
+    bc_train_on_buffer,
     sample_masked_actions,
 )
-from training.models import TankActorNet, TankCentralCriticNet  # noqa: E402
+from training.models import (  # noqa: E402
+    ACTION_MASK_DIM,
+    ALLY_TOKEN_DIM,
+    ENEMY_TOKEN_DIM,
+    GLOBAL_DIM,
+    MAX_ALLY_SLOTS,
+    MAX_ENEMY_SLOTS,
+    SELF_DIM,
+    TERRAIN_DIM,
+    TankActorNet,
+    TankCentralCriticNet,
+)
 from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
 
 
@@ -77,6 +92,87 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
+def collect_bc_demos(
+    vec: TankVexVecEnv,
+    cfg: MAPPOConfig,
+    my_idx: np.ndarray,
+) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """Collects fog-safe 4-personality RuleBot demonstrations for short BC weight initialization."""
+    steps = cfg.bc_steps
+    e_n = cfg.num_envs
+    n_a = cfg.n_per_team
+
+    obs_buf = {
+        "self_vec": np.zeros((steps, e_n, n_a, SELF_DIM), dtype=np.float32),
+        "terrain": np.zeros((steps, e_n, n_a, TERRAIN_DIM), dtype=np.float32),
+        "ally_tokens": np.zeros((steps, e_n, n_a, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM), dtype=np.float32),
+        "ally_mask": np.zeros((steps, e_n, n_a, MAX_ALLY_SLOTS), dtype=np.float32),
+        "enemy_tokens": np.zeros(
+            (steps, e_n, n_a, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM), dtype=np.float32
+        ),
+        "enemy_mask": np.zeros((steps, e_n, n_a, MAX_ENEMY_SLOTS), dtype=np.float32),
+        "global_vec": np.zeros((steps, e_n, n_a, GLOBAL_DIM), dtype=np.float32),
+        "action_masks": np.zeros((steps, e_n, n_a, ACTION_MASK_DIM), dtype=np.float32),
+    }
+    actions_buf = np.zeros((steps, e_n, n_a, 4), dtype=np.int64)
+    dones_buf = np.zeros((steps, e_n), dtype=np.float32)
+
+    rng = np.random.default_rng(cfg.bc_seed)
+    demo_p = [1 + (i % 4) for i in range(e_n)]
+    opp_p = [1 + ((i + 1) % 4) for i in range(e_n)]
+    seeds = [int(cfg.bc_seed * 1000 + i) for i in range(e_n)]
+    obs, _ = vec.reset(
+        seeds=seeds,
+        comp_mode=HET_2V2_COMPS[0][0],
+        n_per_team=n_a,
+        phase_id=1.0,
+        ff_weight=cfg.ff_weight,
+        opponent="bc_rule_bot_4p_mix",
+    )
+
+    for t in range(steps):
+        obs_buf["self_vec"][t] = obs["self_vec"][:, my_idx]
+        obs_buf["terrain"][t] = obs["terrain"][:, my_idx]
+        obs_buf["ally_tokens"][t] = obs["ally_tokens"][:, my_idx]
+        obs_buf["ally_mask"][t] = obs["ally_mask"][:, my_idx].astype(np.float32)
+        obs_buf["enemy_tokens"][t] = obs["enemy_tokens"][:, my_idx]
+        obs_buf["enemy_mask"][t] = obs["enemy_mask"][:, my_idx].astype(np.float32)
+        obs_buf["global_vec"][t] = obs["global_vec"][:, my_idx]
+        obs_buf["action_masks"][t] = obs["action_masks"][:, my_idx].astype(np.float32)
+
+        full_actions = np.zeros((e_n, 20, 4), dtype=np.uint8)
+        for ei, env in enumerate(vec.envs):
+            rb_opp = env.rule_bot_actions(personality_mode=opp_p[ei]).copy()
+            rb_demo = env.rule_bot_actions(personality_mode=demo_p[ei]).copy()
+            full_actions[ei] = rb_opp
+            full_actions[ei, my_idx] = rb_demo[my_idx]
+            actions_buf[t, ei] = rb_demo[my_idx]
+
+        next_obs, _, dones, _ = vec.step(full_actions, ticks_per_step=6)
+        dones_buf[t] = dones.astype(np.float32)
+
+        for ei in range(e_n):
+            if dones[ei]:
+                demo_p[ei] = int(rng.integers(1, 5))
+                opp_p[ei] = int(rng.integers(1, 5))
+                comp_mode = HET_2V2_COMPS[int(rng.integers(0, len(HET_2V2_COMPS)))][0]
+                new_seed = int(rng.integers(1, 2**31 - 1))
+                reset_ob, _ = vec.envs[ei].reset(
+                    seed=new_seed,
+                    map_id=int(rng.integers(0, 3)),
+                    comp_mode=comp_mode,
+                    n_per_team=n_a,
+                    phase_id=1.0,
+                    ff_weight=cfg.ff_weight,
+                    opponent=f"bc_rule_bot_{opp_p[ei]}",
+                )
+                for k in next_obs:
+                    next_obs[k][ei] = reset_ob[k]
+        obs = next_obs
+
+    return obs_buf, actions_buf, dones_buf
+
+
 def train_m4(args: argparse.Namespace) -> None:
     ensure_cdylib()
     device = resolve_device(args.device)
@@ -95,6 +191,11 @@ def train_m4(args: argparse.Namespace) -> None:
         entropy_end=args.entropy_end,
         critic_warmup_updates=args.warmup_updates,
         ff_weight=args.ff_weight,
+        draw_penalty=args.draw_penalty,
+        bc_steps=args.bc_steps if args.resume is None else 0,
+        bc_epochs=args.bc_epochs if args.resume is None else 0,
+        bc_lr=args.bc_lr,
+        bc_seed=args.bc_seed,
         seed=args.seed,
     )
 
@@ -117,22 +218,45 @@ def train_m4(args: argparse.Namespace) -> None:
     buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
     my_idx = np.arange(0, 2 * cfg.n_per_team, 2, dtype=np.int64)  # Team 0 slots
 
-    rng = np.random.default_rng(args.seed)
-    env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
-    seeds = [int(args.seed * 1000 + i) for i in range(cfg.num_envs)]
-    obs, _ = vec.reset(
-        seeds=seeds,
-        comp_mode=HET_2V2_COMPS[0][0],
-        n_per_team=cfg.n_per_team,
-        phase_id=1.0,
-        ff_weight=cfg.ff_weight,
-        opponent="rule_bot_4p_mix",
-    )
-    h_state = torch.zeros(
-        (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
-    )
-
     try:
+        if cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None:
+            t_bc = time.perf_counter()
+            bc_obs, bc_acts, bc_dones = collect_bc_demos(vec, cfg, my_idx)
+            bc_stats = bc_train_on_buffer(
+                actor=trainer.actor,
+                obs_buf=bc_obs,
+                actions_buf=bc_acts,
+                dones_buf=bc_dones,
+                device=device,
+                epochs=cfg.bc_epochs,
+                lr=cfg.bc_lr,
+                num_minibatches=cfg.num_minibatches,
+                max_grad_norm=cfg.max_grad_norm,
+            )
+            bc_wall_s = time.perf_counter() - t_bc
+            print(
+                f"M4_BC_WARMSTART steps={cfg.bc_steps} epochs={cfg.bc_epochs} seed={cfg.bc_seed} "
+                f"loss_init={bc_stats['bc_loss_init']:.4f} loss_final={bc_stats['bc_loss_final']:.4f} "
+                f"acc_move={bc_stats['bc_acc_move']:.3f} acc_target={bc_stats['bc_acc_target']:.3f} "
+                f"acc_fire={bc_stats['bc_acc_fire']:.3f} bc_wall_s={bc_wall_s:.2f}",
+                flush=True,
+            )
+
+        rng = np.random.default_rng(args.seed)
+        env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
+        seeds = [int(args.seed * 1000 + i) for i in range(cfg.num_envs)]
+        obs, _ = vec.reset(
+            seeds=seeds,
+            comp_mode=HET_2V2_COMPS[0][0],
+            n_per_team=cfg.n_per_team,
+            phase_id=1.0,
+            ff_weight=cfg.ff_weight,
+            opponent="rule_bot_4p_mix",
+        )
+        h_state = torch.zeros(
+            (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
+        )
+
         t_start = time.perf_counter()
         for upd in range(1, args.total_updates + 1):
             buf.reset()
@@ -196,7 +320,14 @@ def train_m4(args: argparse.Namespace) -> None:
                     full_actions[ei] = rb
                     full_actions[ei, my_idx] = act_np[ei].astype(np.uint8)
 
-                next_obs, rew, dones, _ = vec.step(full_actions, ticks_per_step=6)
+                next_obs, rew, dones, infos = vec.step(full_actions, ticks_per_step=6)
+
+                # Training-only timeout draw penalty (official gauntlet eval draw remains 0.0)
+                r_win_train = rew["r_win"][:, 0].copy()
+                if cfg.draw_penalty != 0.0:
+                    for ei in range(cfg.num_envs):
+                        if dones[ei] and infos[ei]["done"] == 2 and infos[ei]["winner"] == 2:
+                            r_win_train[ei] -= cfg.draw_penalty
 
                 # Team-0 shared rewards (slot 0 is always Team 0)
                 buf.add(
@@ -214,7 +345,7 @@ def train_m4(args: argparse.Namespace) -> None:
                     critic_global=c_glb,
                     actions=act_np,
                     logp=logp_np,
-                    r_win=rew["r_win"][:, 0],
+                    r_win=r_win_train,
                     r_hp=rew["r_hp"][:, 0],
                     r_ff=rew["r_ff"][:, 0],
                     values=val_np,
@@ -314,6 +445,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 print(
                     f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
                     f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
+                    f"fire={audit['fire_utilization_rate']:.4f} draw={metrics['draw_rate']:.3f} "
                     f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
                     f"manifest={manifest_path}",
                     flush=True,
@@ -340,6 +472,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--entropy-start", type=float, default=0.03)
     p.add_argument("--entropy-end", type=float, default=0.005)
     p.add_argument("--ff-weight", type=float, default=0.5)
+    p.add_argument("--draw-penalty", type=float, default=0.35)
+    p.add_argument("--bc-steps", type=int, default=512)
+    p.add_argument("--bc-epochs", type=int, default=15)
+    p.add_argument("--bc-lr", type=float, default=1e-3)
+    p.add_argument("--bc-seed", type=int, default=7001)
     p.add_argument("--warmup-updates", type=int, default=5)
     p.add_argument("--total-updates", type=int, default=200)
     p.add_argument("--eval-every", type=int, default=25)

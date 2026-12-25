@@ -2,9 +2,9 @@
 """Pure-Python stdlib Termux launcher & poller for TankVex M4 on Kaggle GPU T4 x2.
 
 Modes:
-- smoke      : Fast benchmark re-smoke (num_envs=32, eval_batch_size=16) measuring env_steps_s & gauntlet_s
-- dual-slot1 : Parallel T4 x2 Dual-Arm (Arm A cuda:0 seed=42 baseline + Arm B cuda:1 seed=137 baseline)
-- dual-slot2 : Parallel T4 x2 Dual-Arm (Arm C cuda:0 high-entropy + Arm D cuda:1 rollout/LR variation)
+- smoke      : Fast benchmark re-smoke (BC + MAPPO + batched gauntlet)
+- dual-slot1 : Parallel T4 x2 Dual-Arm (Arm A cuda:0 seed=42 + Arm B cuda:1 seed=137, BC + draw_penalty=0.35)
+- dual-slot2 : Parallel T4 x2 Dual-Arm (Arm C cuda:0 draw_penalty=0.50 + Arm D cuda:1 bc_epochs=25 lr=2e-4)
 - train      : Custom single-GPU run
 """
 
@@ -62,7 +62,8 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
                 "smoke",
                 (
                     "python3 training/train_m4_kaggle.py --device cuda:0 "
-                    "--num-envs 32 --rollout-steps 64 --warmup-updates 2 --total-updates 4 "
+                    "--num-envs 32 --rollout-steps 64 --bc-steps 32 --bc-epochs 2 "
+                    "--draw-penalty 0.35 --warmup-updates 2 --total-updates 4 "
                     "--eval-every 4 --eval-seeds 2 --eval-batch-size 16 "
                     "--registry-dir /kaggle/working/m4_registry_smoke"
                 ),
@@ -71,6 +72,8 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
     if args.mode == "dual-slot1":
         common = (
             f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
+            f"--bc-steps {args.bc_steps} --bc-epochs {args.bc_epochs} "
+            f"--draw-penalty {args.draw_penalty} "
             f"--warmup-updates {args.warmup_updates} --total-updates {args.total_updates} "
             f"--eval-every {args.eval_every} --eval-seeds {args.eval_seeds} "
             "--eval-batch-size 16 --autosave-every 25"
@@ -78,33 +81,36 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
         return [
             (
                 "arm_a_s42",
-                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 {common} "
-                "--registry-dir /kaggle/working/m4_arm_a_s42",
+                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
+                f"{common} --registry-dir /kaggle/working/m4_arm_a_s42",
             ),
             (
                 "arm_b_s137",
-                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 137 {common} "
-                "--registry-dir /kaggle/working/m4_arm_b_s137",
+                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 137 --bc-seed 7002 "
+                f"{common} --registry-dir /kaggle/working/m4_arm_b_s137",
             ),
         ]
     if args.mode == "dual-slot2":
         common = (
-            f"--num-envs {args.num_envs} --warmup-updates {args.warmup_updates} "
-            f"--total-updates {args.total_updates} --eval-every {args.eval_every} "
-            f"--eval-seeds {args.eval_seeds} --eval-batch-size 16 --autosave-every 25"
+            f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
+            f"--bc-steps {args.bc_steps} "
+            f"--warmup-updates {args.warmup_updates} --total-updates {args.total_updates} "
+            f"--eval-every {args.eval_every} --eval-seeds {args.eval_seeds} "
+            "--eval-batch-size 16 --autosave-every 25"
         )
         return [
             (
-                "arm_c_hi_ent",
-                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 2026 "
-                f"--rollout-steps {args.rollout_steps} --entropy-start 0.05 --entropy-end 0.01 "
-                f"{common} --registry-dir /kaggle/working/m4_arm_c_hi_ent",
+                "arm_c_dp50",
+                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 2026 --bc-seed 7003 "
+                f"--bc-epochs {args.bc_epochs} --draw-penalty 0.50 "
+                f"{common} --registry-dir /kaggle/working/m4_arm_c_dp50",
             ),
             (
-                "arm_d_lr_lo",
-                "python3 training/train_m4_kaggle.py --device cuda:1 --seed 777 "
-                "--rollout-steps 128 --actor-lr 0.0002 --critic-lr 0.0004 "
-                f"{common} --registry-dir /kaggle/working/m4_arm_d_lr_lo",
+                "arm_d_bc25_lr2e4",
+                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 777 --bc-seed 7004 "
+                f"--bc-epochs 25 --draw-penalty {args.draw_penalty} "
+                "--actor-lr 0.0002 --critic-lr 0.0004 "
+                f"{common} --registry-dir /kaggle/working/m4_arm_d_bc25_lr2e4",
             ),
         ]
     return [
@@ -113,6 +119,8 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
             (
                 f"python3 training/train_m4_kaggle.py --device cuda:0 "
                 f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
+                f"--bc-steps {args.bc_steps} --bc-epochs {args.bc_epochs} "
+                f"--draw-penalty {args.draw_penalty} "
                 f"--warmup-updates {args.warmup_updates} --total-updates {args.total_updates} "
                 f"--eval-every {args.eval_every} --eval-seeds {args.eval_seeds} "
                 "--eval-batch-size 16 --autosave-every 25 "
@@ -227,8 +235,11 @@ def main() -> None:
     p.add_argument("--mode", choices=["smoke", "dual-slot1", "dual-slot2", "train"], default="smoke")
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=128)
+    p.add_argument("--bc-steps", type=int, default=512)
+    p.add_argument("--bc-epochs", type=int, default=15)
+    p.add_argument("--draw-penalty", type=float, default=0.35)
     p.add_argument("--warmup-updates", type=int, default=5)
-    p.add_argument("--total-updates", type=int, default=400)
+    p.add_argument("--total-updates", type=int, default=300)
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--eval-seeds", type=int, default=8)
     p.add_argument("--ghost-timeout", type=int, default=10)

@@ -3,9 +3,11 @@
 Tests:
 1. Numerical equivalence: `TankActorNet.forward_sequence` vs step-by-step `TankActorNet.forward`
    across random done resets and alive masks (`max_abs_diff < 1e-5`).
-2. CTDE MAPPO GAE + PPO update (actor-frozen critic warmup vs unfrozen actor update, finite loss).
-3. Wilson 95% CI & M4 anti-collapse promotion gate logic.
-4. Immutable CheckpointRegistry (rejects overwrite of existing checkpoint ID).
+2. Short BC warm-start (`bc_train_on_buffer`) strictly reduces masked 4-head CE loss and handles
+   dead tanks + episode done boundaries cleanly; `MAPPOConfig` records BC & draw_penalty metadata.
+3. CTDE MAPPO GAE + PPO update (actor-frozen critic warmup vs unfrozen actor update, finite loss).
+4. Wilson 95% CI & M4 anti-collapse promotion gate logic.
+5. Immutable CheckpointRegistry (rejects overwrite of existing checkpoint ID).
 """
 
 from __future__ import annotations
@@ -23,7 +25,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from training.env_ffi import default_lib_path  # noqa: E402
 from training.eval_gauntlet import wilson_ci95  # noqa: E402
-from training.mappo import MAPPOConfig, MAPPOTrainer, RolloutBuffer  # noqa: E402
+from training.mappo import (  # noqa: E402
+    MAPPOConfig,
+    MAPPOTrainer,
+    RolloutBuffer,
+    bc_train_on_buffer,
+)
 from training.models import TankActorNet, TankCentralCriticNet  # noqa: E402
 from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
 
@@ -85,6 +92,54 @@ def test_forward_sequence_parity() -> None:
         ]
         max_diff = max(diffs)
         assert max_diff < 1e-5, f"forward_sequence parity drift: max_diff={max_diff:.2e}"
+
+
+def test_bc_warmstart_and_config() -> None:
+    """Catching test: BC warm-start reduces 4-head masked CE loss with dead tanks & done resets."""
+    torch.manual_seed(99)
+    np.random.seed(99)
+    cfg = MAPPOConfig(bc_steps=16, bc_epochs=8, bc_lr=3e-3, bc_seed=7001, draw_penalty=0.35)
+    d_cfg = cfg.to_dict()
+    for key in ("bc_steps", "bc_epochs", "bc_lr", "bc_seed", "draw_penalty"):
+        assert key in d_cfg, f"Missing config key: {key}"
+    assert d_cfg["draw_penalty"] == 0.35 and d_cfg["bc_seed"] == 7001
+
+    t_len, e_n, n_a = 16, 4, 2
+    s_vec = np.zeros((t_len, e_n, n_a, 24), dtype=np.float32)
+    s_vec[:, :, :, 11] = 1.0
+    s_vec[-2:, 0, 1, 11] = 0.0  # dead tank edge case
+    s_vec[:, :, :, 19] = 1.0
+    obs_buf = {
+        "self_vec": s_vec,
+        "terrain": np.zeros((t_len, e_n, n_a, 16), dtype=np.float32),
+        "ally_tokens": np.zeros((t_len, e_n, n_a, 9, 15), dtype=np.float32),
+        "ally_mask": np.ones((t_len, e_n, n_a, 9), dtype=np.float32),
+        "enemy_tokens": np.zeros((t_len, e_n, n_a, 10, 17), dtype=np.float32),
+        "enemy_mask": np.zeros((t_len, e_n, n_a, 10), dtype=np.float32),
+        "global_vec": np.zeros((t_len, e_n, n_a, 7), dtype=np.float32),
+        "action_masks": np.ones((t_len, e_n, n_a, 26), dtype=np.float32),
+    }
+    actions_buf = np.zeros((t_len, e_n, n_a, 4), dtype=np.int64)
+    actions_buf[:, :, :, 0] = 2  # consistent move target
+    actions_buf[:, :, :, 3] = 1  # consistent fire target
+    dones_buf = np.zeros((t_len, e_n), dtype=np.float32)
+    dones_buf[7, :] = 1.0
+
+    actor = TankActorNet(hidden_dim=64)
+    stats = bc_train_on_buffer(
+        actor=actor,
+        obs_buf=obs_buf,
+        actions_buf=actions_buf,
+        dones_buf=dones_buf,
+        device=torch.device("cpu"),
+        epochs=8,
+        lr=5e-3,
+        num_minibatches=2,
+        chunk_len=8,
+    )
+    assert np.isfinite(stats["bc_loss_init"]) and np.isfinite(stats["bc_loss_final"])
+    assert stats["bc_loss_final"] < stats["bc_loss_init"] * 0.6, f"BC did not converge: {stats}"
+    assert stats["bc_acc_fire"] > 0.8, f"BC fire accuracy too low: {stats}"
 
 
 def test_mappo_warmup_and_update() -> None:
@@ -216,10 +271,11 @@ def test_registry_and_promotion_gate() -> None:
 
 def main() -> None:
     test_forward_sequence_parity()
+    test_bc_warmstart_and_config()
     test_mappo_warmup_and_update()
     test_registry_and_promotion_gate()
     has_lib = default_lib_path(REPO_ROOT).exists()
-    print(f"M4_SMOKE_PASS seq_parity=ok ffi_cdylib_present={has_lib}")
+    print(f"M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok ffi_cdylib_present={has_lib}")
 
 
 if __name__ == "__main__":

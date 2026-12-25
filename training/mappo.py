@@ -2,6 +2,7 @@
 
 Implements:
 - Shared fog-safe GRU Actor (`TankActorNet`) + Training-only Centralized Critic (`TankCentralCriticNet`)
+- Optional short BC warm-start (`bc_train_on_buffer`) as weight initialization only (BC loss = 0 during MAPPO)
 - Vectorized `[T*B]` pre-encoding before GRUCell loop for fast CUDA throughput
 - GAE (lambda=0.95, gamma=0.99 per 5 Hz decision step)
 - PPO clip (0.2), epochs (5-10, default 6), minibatch by envs (preserves GRU sequence continuity)
@@ -18,6 +19,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributions import Categorical
 
 from training.models import (
@@ -56,6 +58,11 @@ class MAPPOConfig:
     post_warmup_actor_lr_scale: float = 0.5
     post_warmup_updates: int = 10
     ff_weight: float = 0.5
+    draw_penalty: float = 0.35
+    bc_steps: int = 0
+    bc_epochs: int = 0
+    bc_lr: float = 1e-3
+    bc_seed: int = 7001
     hidden_dim: int = 128
     seed: int = 42
 
@@ -143,6 +150,155 @@ def sample_masked_actions(
     ent = sum(d.entropy() for d in dists)
     actions = torch.stack(acts, dim=-1)  # [B, 4]
     return actions, logp, ent, h_out
+
+
+def bc_train_on_buffer(
+    actor: TankActorNet,
+    obs_buf: Dict[str, np.ndarray],
+    actions_buf: np.ndarray,
+    dones_buf: np.ndarray,
+    device: torch.device,
+    epochs: int = 15,
+    lr: float = 1e-3,
+    num_minibatches: int = 4,
+    chunk_len: int = 64,
+    max_grad_norm: float = 0.5,
+) -> Dict[str, float]:
+    """Supervised Behavioral Cloning warm-start (weight initialization only; BC loss = 0 during MAPPO).
+
+    Trains `actor` via truncated-BPTT `forward_sequence` with strict 4-head action masking and
+    alive-only cross-entropy so dead tanks never corrupt gradients.
+    """
+    t_total, num_envs, n_agents = actions_buf.shape[:3]
+    if t_total <= 0 or epochs <= 0:
+        return {
+            "bc_loss_init": 0.0,
+            "bc_loss_final": 0.0,
+            "bc_acc_move": 0.0,
+            "bc_acc_target": 0.0,
+            "bc_acc_fire": 0.0,
+        }
+
+    actor.train()
+    opt = torch.optim.Adam(actor.parameters(), lr=lr, eps=1e-5)
+    env_indices = np.arange(num_envs)
+    mb_envs = max(1, num_envs // max(1, num_minibatches))
+    c_len = max(1, min(chunk_len, t_total))
+
+    loss_init = 0.0
+    loss_final = 0.0
+    acc_move = 0.0
+    acc_target = 0.0
+    acc_fire = 0.0
+
+    for ep in range(epochs):
+        np.random.shuffle(env_indices)
+        ep_losses: List[float] = []
+        ep_m_ok = 0.0
+        ep_t_ok = 0.0
+        ep_f_ok = 0.0
+        ep_alive = 0.0
+
+        for start in range(0, num_envs, mb_envs):
+            e_idx = env_indices[start : start + mb_envs]
+            if e_idx.size == 0:
+                continue
+            b_e = e_idx.size
+            b_agents = b_e * n_agents
+            h = torch.zeros((b_agents, actor.hidden_dim), dtype=torch.float32, device=device)
+
+            for t0 in range(0, t_total, c_len):
+                t1 = min(t0 + c_len, t_total)
+                t_c = t1 - t0
+
+                s_v = torch.as_tensor(obs_buf["self_vec"][t0:t1, e_idx], device=device).reshape(
+                    t_c, b_agents, SELF_DIM
+                )
+                ter = torch.as_tensor(obs_buf["terrain"][t0:t1, e_idx], device=device).reshape(
+                    t_c, b_agents, TERRAIN_DIM
+                )
+                a_t = torch.as_tensor(obs_buf["ally_tokens"][t0:t1, e_idx], device=device).reshape(
+                    t_c, b_agents, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM
+                )
+                a_m = torch.as_tensor(obs_buf["ally_mask"][t0:t1, e_idx], device=device).reshape(
+                    t_c, b_agents, MAX_ALLY_SLOTS
+                )
+                e_t = torch.as_tensor(obs_buf["enemy_tokens"][t0:t1, e_idx], device=device).reshape(
+                    t_c, b_agents, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM
+                )
+                e_m = torch.as_tensor(obs_buf["enemy_mask"][t0:t1, e_idx], device=device).reshape(
+                    t_c, b_agents, MAX_ENEMY_SLOTS
+                )
+                g_v = torch.as_tensor(obs_buf["global_vec"][t0:t1, e_idx], device=device).reshape(
+                    t_c, b_agents, GLOBAL_DIM
+                )
+                am = torch.as_tensor(obs_buf["action_masks"][t0:t1, e_idx], device=device).reshape(
+                    t_c * b_agents, ACTION_MASK_DIM
+                )
+                act_t = torch.as_tensor(
+                    actions_buf[t0:t1, e_idx], dtype=torch.long, device=device
+                ).reshape(t_c * b_agents, 4)
+                dones_c = (
+                    torch.as_tensor(dones_buf[t0:t1, e_idx], dtype=torch.float32, device=device)
+                    .unsqueeze(-1)
+                    .expand(t_c, b_e, n_agents)
+                    .reshape(t_c, b_agents)
+                )
+
+                m_lg, s_lg, t_lg, f_lg, h_next = actor.forward_sequence(
+                    s_v, ter, a_t, a_m, e_t, e_m, g_v, h, dones_c
+                )
+                h = (h_next * (1.0 - dones_c[-1]).unsqueeze(-1)).detach()
+
+                alive_idx = s_v[:, :, 11].reshape(-1) > 0.5
+                if not bool(alive_idx.any()):
+                    continue
+
+                flat_logits = (
+                    m_lg.reshape(t_c * b_agents, -1)[alive_idx],
+                    s_lg.reshape(t_c * b_agents, -1)[alive_idx],
+                    t_lg.reshape(t_c * b_agents, -1)[alive_idx],
+                    f_lg.reshape(t_c * b_agents, -1)[alive_idx],
+                )
+                masked = TankActorNet.apply_action_masks(flat_logits, am[alive_idx])
+                targets = act_t[alive_idx]
+
+                loss = (
+                    F.cross_entropy(masked[0], targets[:, 0])
+                    + F.cross_entropy(masked[1], targets[:, 1])
+                    + F.cross_entropy(masked[2], targets[:, 2])
+                    + F.cross_entropy(masked[3], targets[:, 3])
+                )
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(actor.parameters(), max_grad_norm)
+                opt.step()
+
+                ep_losses.append(float(loss.item()))
+                with torch.no_grad():
+                    n_ok = float(targets.shape[0])
+                    ep_alive += n_ok
+                    ep_m_ok += float((masked[0].argmax(dim=-1) == targets[:, 0]).sum().item())
+                    ep_t_ok += float((masked[2].argmax(dim=-1) == targets[:, 2]).sum().item())
+                    ep_f_ok += float((masked[3].argmax(dim=-1) == targets[:, 3]).sum().item())
+
+        mean_loss = float(np.mean(ep_losses)) if ep_losses else 0.0
+        if ep == 0:
+            loss_init = mean_loss
+        loss_final = mean_loss
+        if ep_alive > 0.0:
+            acc_move = ep_m_ok / ep_alive
+            acc_target = ep_t_ok / ep_alive
+            acc_fire = ep_f_ok / ep_alive
+
+    return {
+        "bc_loss_init": loss_init,
+        "bc_loss_final": loss_final,
+        "bc_acc_move": acc_move,
+        "bc_acc_target": acc_target,
+        "bc_acc_fire": acc_fire,
+    }
 
 
 class RolloutBuffer:
