@@ -372,8 +372,8 @@ fn overlaps_other_tank(state: &WorldState, idx: usize, cand_x: i32, cand_y: i32)
 
 fn find_enemy_by_slot(state: &WorldState, my_team: u8, slot: u8) -> Option<usize> {
     let mut seen = 0u8;
-    for i in 0..state.active_tanks {
-        if state.team[i] != my_team {
+    for (i, &team) in state.team.iter().enumerate().take(state.active_tanks) {
+        if team != my_team {
             if seen == slot {
                 return Some(i);
             }
