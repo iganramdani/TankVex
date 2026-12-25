@@ -202,3 +202,67 @@ fn test_p0_5_last_shell_resolves_before_ammo_zero_disable() {
     assert!(s.disabled[0], "Tank must become disabled once ammo==0 and last shell resolved");
     assert!(s.hp[1] < spec_for(TankClass::Light).hp_max, "Last shell must have hit target!");
 }
+
+#[test]
+fn test_m1_1_observation_zero_leak_and_stale_memory() {
+    use tank_core::observation::{build_observation, TankObservation};
+    let map = MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json"))
+        .expect("map");
+    let mut s = WorldState::new(77);
+    s.spawn_tank(0, TankClass::Light, 200_000, 150_000, 16_384);
+    s.spawn_tank(1, TankClass::Heavy, 800_000, 850_000, 49_152);
+    let acts = [TankAction::default(); 2];
+    step_world(&mut s, &map, &acts);
+
+    let mut obs = TankObservation::default();
+    build_observation(&s, &map, 0, 1.0, 0.0, &mut obs);
+    assert_eq!(obs.enemy_mask[0], 0, "Unseen enemy must have mask=0");
+    assert!(obs.enemy_tokens[0].iter().all(|&v| v == 0.0), "Unseen enemy token must be zero");
+    assert_eq!(obs.global_vec[2], 0.0, "No unseen eliminations leaked");
+
+    // Simulate stale memory (enemy known but currently not visible)
+    s.enemy_known[0][1] = true;
+    s.enemy_visible[0][1] = false;
+    s.enemy_last_x_mm[0][1] = 750_000;
+    s.enemy_last_y_mm[0][1] = 800_000;
+    s.enemy_memory_age[0][1] = 60;
+    build_observation(&s, &map, 0, 1.0, 0.0, &mut obs);
+    assert_eq!(obs.enemy_mask[0], 1, "Known enemy must have mask=1");
+    assert_eq!(obs.enemy_tokens[0][3], 0.0, "visible_now must be 0.0 for stale memory");
+    assert!(obs.enemy_tokens[0][4] > 0.0, "memory_age must be > 0 for stale memory");
+    assert_eq!(obs.enemy_tokens[0][5], 0.0, "Stale memory must not leak live enemy HP");
+}
+
+#[test]
+fn test_m2_all_four_rule_bot_personalities_complete_without_collapse() {
+    use tank_core::rule_bot::{decide_action, RuleBotPersonality};
+    let map = MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json"))
+        .expect("map");
+    for &p in &RuleBotPersonality::ALL {
+        let run_once = || {
+            let mut s = WorldState::new(303);
+            s.spawn_tank(0, TankClass::Light, 220_000, 140_000, 16_384);
+            s.spawn_tank(0, TankClass::Heavy, 320_000, 140_000, 16_384);
+            s.spawn_tank(1, TankClass::Light, 780_000, 860_000, 49_152);
+            s.spawn_tank(1, TankClass::Heavy, 680_000, 860_000, 49_152);
+            let mut acts = [TankAction::default(); 4];
+            for tick in 0..300u32 {
+                if tick % 6 == 0 {
+                    for (i, a) in acts.iter_mut().enumerate() {
+                        *a = decide_action(&s, &map, i, p);
+                    }
+                }
+                step_world(&mut s, &map, &acts);
+            }
+            (s.state_hash(), s.x_mm[0], s.y_mm[0])
+        };
+        let r1 = run_once();
+        let r2 = run_once();
+        assert_eq!(r1, r2, "RuleBot {:?} must be 100% deterministic", p);
+        assert!(
+            r1.1 != 220_000 || r1.2 != 140_000,
+            "RuleBot {:?} must move from spawn without immediate stall",
+            p
+        );
+    }
+}

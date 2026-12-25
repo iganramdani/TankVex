@@ -1,4 +1,4 @@
-name: TankVex M1 CI
+name: TankVex M1+M2 CI
 
 on:
   push:
@@ -6,14 +6,17 @@ on:
   pull_request:
 
 jobs:
-  rust-m1-gates:
+  rust-m1-m2-gates:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Verify M0 SHA-256 locks
         run: cd docs/m0_locked && sha256sum -c SHA256SUMS.txt
-      - name: Validate Map v1 JSON
-        run: python3 tests/validate_map.py
+      - name: Validate Map v1 & Parametric Variants
+        run: |
+          python3 tests/validate_map.py assets/maps/dust_valley_v1.json
+          python3 tests/validate_map.py assets/maps/dust_valley_v1_var1.json
+          python3 tests/validate_map.py assets/maps/dust_valley_v1_var2.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -21,8 +24,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo test (release)
         run: cargo test --workspace --release
-      - name: Run M1 throughput benchmark smoke
+      - name: Run M1.1+M2 throughput benchmark (Pure + RuleBot + ObsBuild)
         run: cargo run --release --bin m1_bench -p tank_core
-      - name: Cargo fmt check
-        continue-on-error: true
+      - name: Run M2 Class-Balance Stress Matrix & Personality Gauntlet
+        run: cargo run --release --bin m2_matrix -p tank_core
+      - name: Cargo fmt check (strict)
         run: cargo fmt --all -- --check
+
+  arm64-determinism:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test (release, ARM64)
+        run: cargo test --workspace --release
+      - name: Run M1.1+M2 throughput & hash check (ARM64)
+        run: cargo run --release --bin m1_bench -p tank_core

@@ -44,13 +44,22 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             let target_speed = (spec.max_speed_mm_s * speed_pct) / 100;
 
             if !tactical_reverse {
-                let step_turn = spec.hull_turn_brads_s / TICK_RATE_HZ;
+                let h_num = spec.hull_turn_brads_s + state.hull_turn_rem[i] as i32;
+                let step_turn = h_num / TICK_RATE_HZ;
+                state.hull_turn_rem[i] = (h_num % TICK_RATE_HZ) as i16;
                 state.hull_brads[i] = slew_toward(state.hull_brads[i], desired_world_dir, step_turn);
             }
-            let signed_speed = if tactical_reverse {
+            let desired_signed = if tactical_reverse {
                 -target_speed
             } else {
                 target_speed
+            };
+            let accel_step = 400; // 12 m/s^2 deterministic integer acceleration at 30 Hz
+            let cur_spd = state.speed_mm_s[i];
+            let signed_speed = if desired_signed > cur_spd {
+                (cur_spd + accel_step).min(desired_signed)
+            } else {
+                (cur_spd - accel_step).max(desired_signed)
             };
             state.speed_mm_s[i] = signed_speed;
 
@@ -100,7 +109,9 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         } else if act.target_slot == 10 {
             desired_aim = state.hull_brads[i];
         }
-        let turret_step = spec.turret_turn_brads_s / TICK_RATE_HZ;
+        let t_num = spec.turret_turn_brads_s + state.turret_turn_rem[i] as i32;
+        let turret_step = t_num / TICK_RATE_HZ;
+        state.turret_turn_rem[i] = (t_num % TICK_RATE_HZ) as i16;
         state.turret_brads[i] = slew_toward(state.turret_brads[i], desired_aim, turret_step);
 
         // Fire command gated strictly by physical legality (last shell resolves before ammo==0 disable)
@@ -119,6 +130,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                     state.reload_ticks[i] = spec.reload_ticks;
                     state.ammo[i] = state.ammo[i].saturating_sub(1);
                     state.fired_this_tick[i] = true;
+                state.last_fired_tick[i] = state.tick;
                     apply_firing_reveal(state, map, i);
                 }
             }

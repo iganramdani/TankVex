@@ -25,6 +25,8 @@ pub struct WorldState {
     pub speed_mm_s: [i32; MAX_TANKS],
     pub hull_brads: [u16; MAX_TANKS],
     pub turret_brads: [u16; MAX_TANKS],
+    pub hull_turn_rem: [i16; MAX_TANKS],
+    pub turret_turn_rem: [i16; MAX_TANKS],
     pub hp: [i32; MAX_TANKS],
     pub ammo: [u16; MAX_TANKS],
     pub reload_ticks: [u16; MAX_TANKS],
@@ -33,6 +35,7 @@ pub struct WorldState {
     pub idle_ticks: [u16; MAX_TANKS],
     pub stuck_ticks: [u16; MAX_TANKS],
     pub fired_this_tick: [bool; MAX_TANKS],
+    pub last_fired_tick: [u32; MAX_TANKS],
     // Per-team fog-of-war detection & last-known enemy memory (zero omniscient leak)
     pub enemy_visible: [[bool; MAX_TANKS]; 2],
     pub enemy_known: [[bool; MAX_TANKS]; 2],
@@ -61,6 +64,8 @@ impl WorldState {
             speed_mm_s: [0; MAX_TANKS],
             hull_brads: [0; MAX_TANKS],
             turret_brads: [0; MAX_TANKS],
+            hull_turn_rem: [0; MAX_TANKS],
+            turret_turn_rem: [0; MAX_TANKS],
             hp: [0; MAX_TANKS],
             ammo: [0; MAX_TANKS],
             reload_ticks: [0; MAX_TANKS],
@@ -69,6 +74,7 @@ impl WorldState {
             idle_ticks: [0; MAX_TANKS],
             stuck_ticks: [0; MAX_TANKS],
             fired_this_tick: [false; MAX_TANKS],
+            last_fired_tick: [0; MAX_TANKS],
             enemy_visible: [[false; MAX_TANKS]; 2],
             enemy_known: [[false; MAX_TANKS]; 2],
             enemy_last_x_mm: [[0; MAX_TANKS]; 2],
@@ -103,6 +109,8 @@ impl WorldState {
         self.speed_mm_s[id] = 0;
         self.hull_brads[id] = heading_brads;
         self.turret_brads[id] = heading_brads;
+        self.hull_turn_rem[id] = 0;
+        self.turret_turn_rem[id] = 0;
         self.hp[id] = spec.hp_max;
         self.ammo[id] = spec.ammo_max;
         self.reload_ticks[id] = 0;
@@ -111,6 +119,7 @@ impl WorldState {
         self.idle_ticks[id] = 0;
         self.stuck_ticks[id] = 0;
         self.fired_this_tick[id] = false;
+        self.last_fired_tick[id] = 0;
         self.active_tanks += 1;
         id
     }
@@ -142,6 +151,8 @@ impl WorldState {
             h.write_i32(self.speed_mm_s[i]);
             h.write_u16(self.hull_brads[i]);
             h.write_u16(self.turret_brads[i]);
+            h.write_i16(self.hull_turn_rem[i]);
+            h.write_i16(self.turret_turn_rem[i]);
             h.write_i32(self.hp[i]);
             h.write_u16(self.ammo[i]);
             h.write_u16(self.reload_ticks[i]);
@@ -149,6 +160,7 @@ impl WorldState {
             h.write_i32(self.gun_hp[i]);
             h.write_u16(self.idle_ticks[i]);
             h.write_u16(self.stuck_ticks[i]);
+            h.write_u32(self.last_fired_tick[i]);
             for t in 0..2 {
                 h.write_u8(self.enemy_visible[t][i] as u8);
                 h.write_u8(self.enemy_known[t][i] as u8);
@@ -158,12 +170,14 @@ impl WorldState {
             }
         }
         for p in &self.projectiles {
+            h.write_u8(p.active as u8);
             if p.active {
-                h.write_u8(p.owner_id);
                 h.write_i64(p.x_um);
                 h.write_i64(p.y_um);
-                h.write_i64(p.rem_x);
-                h.write_i64(p.rem_y);
+                h.write_i16(p.rem_x_um);
+                h.write_i16(p.rem_y_um);
+                h.write_u16(p.heading_brads);
+                h.write_u16(p.ticks_alive);
             }
         }
         self.rng.hash_into(&mut h);

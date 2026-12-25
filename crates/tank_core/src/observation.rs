@@ -1,4 +1,11 @@
-//! Observation Schema v1.1 constants & zero-leak egocentric layout (Self 24, Terrain 16, Ally 9x15, Enemy 10x17, Global 7).
+//! Observation Schema v1.1 & Zero-GC egocentric observation builder (zero omniscient leak).
+//! Dimensions: Self 24, Terrain 16, Ally 9x15, Enemy 10x17, Global 7.
+
+use crate::class_table::spec_for;
+use crate::fixed::{angle_diff_brads, lut_cos_q15, lut_sin_q15};
+use crate::los::distance_mm;
+use crate::map::{MapGrid, CELL_SIZE_MM, GRID_H, GRID_W, MAP_HEIGHT_MM, MAP_WIDTH_MM};
+use crate::state::WorldState;
 
 pub const SELF_DIM: usize = 24;
 pub const TERRAIN_DIM: usize = 16;
@@ -31,4 +38,225 @@ impl Default for TankObservation {
             global_vec: [0.0; GLOBAL_DIM],
         }
     }
+}
+
+/// Populates `out` in-place with zero heap allocations and strict fog-of-war isolation.
+pub fn build_observation(
+    state: &WorldState,
+    map: &MapGrid,
+    tank_id: usize,
+    phase_id: f32,
+    ff_weight: f32,
+    out: &mut TankObservation,
+) {
+    out.self_vec.fill(0.0);
+    out.terrain_probes.fill(0.0);
+    out.ally_mask.fill(0);
+    out.enemy_mask.fill(0);
+    for slot in &mut out.ally_tokens {
+        slot.fill(0.0);
+    }
+    for slot in &mut out.enemy_tokens {
+        slot.fill(0.0);
+    }
+    out.global_vec.fill(0.0);
+
+    if tank_id >= state.active_tanks {
+        return;
+    }
+
+    let my_team = (state.team[tank_id] & 1) as usize;
+    let spec = spec_for(state.class[tank_id]);
+    let mx = state.x_mm[tank_id];
+    let my = state.y_mm[tank_id];
+    let hull = state.hull_brads[tank_id];
+    let turret = state.turret_brads[tank_id];
+    let h_cos = lut_cos_q15(hull) as f32 / 32_768.0;
+    let h_sin = lut_sin_q15(hull) as f32 / 32_768.0;
+    let t_rel = angle_diff_brads(turret, hull) as f32 / 32_768.0;
+    let t_cos = lut_cos_q15(turret) as f32 / 32_768.0;
+    let t_sin = lut_sin_q15(turret) as f32 / 32_768.0;
+
+    // Self vector (24 floats)
+    out.self_vec[0] = mx as f32 / MAP_WIDTH_MM as f32;
+    out.self_vec[1] = my as f32 / MAP_HEIGHT_MM as f32;
+    out.self_vec[2] = h_cos;
+    out.self_vec[3] = h_sin;
+    out.self_vec[4] = t_cos;
+    out.self_vec[5] = t_sin;
+    out.self_vec[6] = t_rel;
+    out.self_vec[7] = state.speed_mm_s[tank_id] as f32 / spec.max_speed_mm_s.max(1) as f32;
+    out.self_vec[8] = state.hp[tank_id] as f32 / spec.hp_max.max(1) as f32;
+    out.self_vec[9] = state.ammo[tank_id] as f32 / spec.ammo_max.max(1) as f32;
+    out.self_vec[10] = state.reload_ticks[tank_id] as f32 / spec.reload_ticks.max(1) as f32;
+    out.self_vec[11] = if state.alive[tank_id] { 1.0 } else { 0.0 };
+    out.self_vec[12] = if state.disabled[tank_id] { 1.0 } else { 0.0 };
+    out.self_vec[13] = if state.track_disabled(tank_id) {
+        1.0
+    } else {
+        0.0
+    };
+    out.self_vec[14] = if state.gun_disabled(tank_id) {
+        1.0
+    } else {
+        0.0
+    };
+    out.self_vec[15] = (state.idle_ticks[tank_id] as f32 / 1_350.0).min(1.0);
+    out.self_vec[16] = (state.stuck_ticks[tank_id] as f32 / 45.0).min(1.0);
+    out.self_vec[17] = if state.fired_this_tick[tank_id] {
+        1.0
+    } else {
+        0.0
+    };
+    let ticks_since_shot = state.tick.saturating_sub(state.last_fired_tick[tank_id]);
+    out.self_vec[18] = (ticks_since_shot as f32 / 300.0).min(1.0);
+    let cls_idx = state.class[tank_id] as usize;
+    if cls_idx < 4 {
+        out.self_vec[19 + cls_idx] = 1.0;
+    }
+    out.self_vec[23] = my_team as f32;
+
+    // Terrain probes (16 floats: 8 egocentric dirs x 2 distances: 25m and 75m)
+    let probe_dists = [25_000i64, 75_000i64];
+    for dir in 0..8usize {
+        let ang = hull.wrapping_add((dir as u16) * 8_192);
+        let c = lut_cos_q15(ang) as i64;
+        let s = lut_sin_q15(ang) as i64;
+        for (ri, &dist) in probe_dists.iter().enumerate() {
+            let px = mx as i64 + (dist * c) / 32_768;
+            let py = my as i64 + (dist * s) / 32_768;
+            let blocked = if !(0..MAP_WIDTH_MM as i64).contains(&px)
+                || !(0..MAP_HEIGHT_MM as i64).contains(&py)
+            {
+                1.0
+            } else {
+                let gx = ((px as i32) / CELL_SIZE_MM).clamp(0, (GRID_W - 1) as i32) as usize;
+                let gy = ((py as i32) / CELL_SIZE_MM).clamp(0, (GRID_H - 1) as i32) as usize;
+                if map.is_blocked_cell(gx, gy) {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
+            out.terrain_probes[dir * 2 + ri] = blocked;
+        }
+    }
+
+    // Stable ally_id slots (0..9) & stable enemy_id slots (0..10)
+    let mut ally_slot = 0usize;
+    let mut enemy_slot = 0usize;
+    let mut allies_total = 0u32;
+    let mut allies_alive = 0u32;
+    let mut enemies_total = 0u32;
+    let mut known_elim_enemies = 0u32;
+    let mut team_hp_cur = 0i64;
+    let mut team_hp_max = 0i64;
+
+    for i in 0..state.active_tanks {
+        let ispec = spec_for(state.class[i]);
+        if (state.team[i] & 1) as usize == my_team {
+            allies_total += 1;
+            team_hp_max += ispec.hp_max as i64;
+            if state.alive[i] && !state.disabled[i] {
+                allies_alive += 1;
+                team_hp_cur += state.hp[i] as i64;
+            }
+            if i == tank_id || ally_slot >= MAX_ALLY_SLOTS {
+                continue;
+            }
+            out.ally_mask[ally_slot] = if state.alive[i] { 1 } else { 0 };
+            let dx = (state.x_mm[i] - mx) as f32 / 1_000_000.0;
+            let dy = (state.y_mm[i] - my) as f32 / 1_000_000.0;
+            let rel_x = dx * h_cos + dy * h_sin;
+            let rel_y = -dx * h_sin + dy * h_cos;
+            let dist = distance_mm(mx, my, state.x_mm[i], state.y_mm[i]) as f32 / 1_000_000.0;
+            let tok = &mut out.ally_tokens[ally_slot];
+            tok[0] = rel_x;
+            tok[1] = rel_y;
+            tok[2] = dist;
+            tok[3] = lut_cos_q15(state.hull_brads[i]) as f32 / 32_768.0;
+            tok[4] = lut_sin_q15(state.hull_brads[i]) as f32 / 32_768.0;
+            tok[5] = state.hp[i] as f32 / ispec.hp_max.max(1) as f32;
+            tok[6] = state.ammo[i] as f32 / ispec.ammo_max.max(1) as f32;
+            tok[7] = state.reload_ticks[i] as f32 / ispec.reload_ticks.max(1) as f32;
+            tok[8] = if state.alive[i] { 1.0 } else { 0.0 };
+            tok[9] = if state.disabled[i] { 1.0 } else { 0.0 };
+            tok[10] = if state.track_disabled(i) { 1.0 } else { 0.0 };
+            let ci = state.class[i] as usize;
+            if ci < 4 {
+                tok[11 + ci] = 1.0;
+            }
+            ally_slot += 1;
+        } else {
+            enemies_total += 1;
+            let known = state.enemy_known[my_team][i];
+            let visible = state.enemy_visible[my_team][i];
+            if known && (!state.alive[i] || state.disabled[i]) {
+                known_elim_enemies += 1;
+            }
+            if enemy_slot >= MAX_ENEMY_SLOTS {
+                continue;
+            }
+            if known {
+                out.enemy_mask[enemy_slot] = 1;
+                let ex = state.enemy_last_x_mm[my_team][i];
+                let ey = state.enemy_last_y_mm[my_team][i];
+                let dx = (ex - mx) as f32 / 1_000_000.0;
+                let dy = (ey - my) as f32 / 1_000_000.0;
+                let rel_x = dx * h_cos + dy * h_sin;
+                let rel_y = -dx * h_sin + dy * h_cos;
+                let dist = distance_mm(mx, my, ex, ey) as f32 / 1_000_000.0;
+                let tok = &mut out.enemy_tokens[enemy_slot];
+                tok[0] = rel_x;
+                tok[1] = rel_y;
+                tok[2] = dist;
+                tok[3] = if visible { 1.0 } else { 0.0 };
+                tok[4] = (state.enemy_memory_age[my_team][i] as f32 / 300.0).min(1.0);
+                // Strictly avoid omniscient HP/heading leak when stale (visible == false)
+                tok[5] = if visible {
+                    state.hp[i] as f32 / ispec.hp_max.max(1) as f32
+                } else {
+                    0.0
+                };
+                tok[6] = if visible {
+                    lut_cos_q15(state.hull_brads[i]) as f32 / 32_768.0
+                } else {
+                    0.0
+                };
+                tok[7] = if visible {
+                    lut_sin_q15(state.hull_brads[i]) as f32 / 32_768.0
+                } else {
+                    0.0
+                };
+                tok[8] = if visible && state.track_disabled(i) {
+                    1.0
+                } else {
+                    0.0
+                };
+                tok[9] = if visible && state.gun_disabled(i) {
+                    1.0
+                } else {
+                    0.0
+                };
+                tok[10] = if state.alive[i] { 1.0 } else { 0.0 };
+                tok[11] = if state.disabled[i] { 1.0 } else { 0.0 };
+                // Threat heuristic feature (inside token; never used to re-sort slots)
+                tok[12] = (1.0 - dist).clamp(0.0, 1.0);
+                let ci = state.class[i] as usize;
+                if ci < 4 {
+                    tok[13 + ci] = 1.0;
+                }
+            }
+            enemy_slot += 1;
+        }
+    }
+
+    // Global vector (7 floats, zero omniscient enemy count leak)
+    out.global_vec[0] = (state.tick as f32 / 14_400.0).min(1.0);
+    out.global_vec[1] = allies_alive as f32 / allies_total.max(1) as f32;
+    out.global_vec[2] = known_elim_enemies as f32 / enemies_total.max(1) as f32;
+    out.global_vec[3] = team_hp_cur as f32 / team_hp_max.max(1) as f32;
+    out.global_vec[4] = phase_id;
+    out.global_vec[5] = ff_weight;
+    out.global_vec[6] = 0.0;
 }

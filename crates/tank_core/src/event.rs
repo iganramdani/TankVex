@@ -60,6 +60,10 @@ impl EventRing {
         self.len = 0;
     }
 
+    pub fn as_slice(&self) -> &[SimEvent] {
+        &self.events[..self.len]
+    }
+
     pub fn push(&mut self, ev: SimEvent) {
         if self.len < EVENT_RING_CAP {
             self.events[self.len] = ev;

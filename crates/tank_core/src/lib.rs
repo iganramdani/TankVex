@@ -14,4 +14,5 @@ pub mod projectile;
 pub mod replay;
 pub mod reward;
 pub mod rng;
+pub mod rule_bot;
 pub mod state;

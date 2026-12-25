@@ -1,0 +1,182 @@
+{
+  "map_id": "dust_valley_v1_var1",
+  "map_version": 1,
+  "width_mm": 1000000,
+  "height_mm": 1000000,
+  "cell_size_mm": 5000,
+  "grid_w": 200,
+  "grid_h": 200,
+  "symmetry": "rot180",
+  "spawns": [
+    {
+      "team": 0,
+      "slot": 0,
+      "x_mm": 450000,
+      "y_mm": 100000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 1,
+      "x_mm": 550000,
+      "y_mm": 100000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 1,
+      "slot": 0,
+      "x_mm": 550000,
+      "y_mm": 900000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 1,
+      "x_mm": 450000,
+      "y_mm": 900000,
+      "heading_brads": 49152
+    }
+  ],
+  "obstacles": [
+    {
+      "x_mm": 435000,
+      "y_mm": 470000,
+      "w_mm": 130000,
+      "h_mm": 60000,
+      "kind": "central_ruin"
+    },
+    {
+      "x_mm": 235000,
+      "y_mm": 310000,
+      "w_mm": 40000,
+      "h_mm": 50000,
+      "kind": "ridge_boulder"
+    },
+    {
+      "x_mm": 725000,
+      "y_mm": 640000,
+      "w_mm": 40000,
+      "h_mm": 50000,
+      "kind": "ridge_boulder"
+    },
+    {
+      "x_mm": 705000,
+      "y_mm": 270000,
+      "w_mm": 45000,
+      "h_mm": 45000,
+      "kind": "ruin_block"
+    },
+    {
+      "x_mm": 250000,
+      "y_mm": 685000,
+      "w_mm": 45000,
+      "h_mm": 45000,
+      "kind": "ruin_block"
+    },
+    {
+      "x_mm": 365000,
+      "y_mm": 200000,
+      "w_mm": 35000,
+      "h_mm": 30000,
+      "kind": "spawn_screen"
+    },
+    {
+      "x_mm": 600000,
+      "y_mm": 770000,
+      "w_mm": 35000,
+      "h_mm": 30000,
+      "kind": "spawn_screen"
+    }
+  ],
+  "cover": [
+    {
+      "x_mm": 425000,
+      "y_mm": 350000,
+      "w_mm": 30000,
+      "h_mm": 20000,
+      "kind": "valley_berm"
+    },
+    {
+      "x_mm": 545000,
+      "y_mm": 630000,
+      "w_mm": 30000,
+      "h_mm": 20000,
+      "kind": "valley_berm"
+    },
+    {
+      "x_mm": 155000,
+      "y_mm": 410000,
+      "w_mm": 25000,
+      "h_mm": 40000,
+      "kind": "flank_gully_cover"
+    },
+    {
+      "x_mm": 820000,
+      "y_mm": 550000,
+      "w_mm": 25000,
+      "h_mm": 40000,
+      "kind": "flank_gully_cover"
+    },
+    {
+      "x_mm": 625000,
+      "y_mm": 390000,
+      "w_mm": 30000,
+      "h_mm": 30000,
+      "kind": "ruin_wall"
+    },
+    {
+      "x_mm": 345000,
+      "y_mm": 580000,
+      "w_mm": 30000,
+      "h_mm": 30000,
+      "kind": "ruin_wall"
+    }
+  ],
+  "forest": [
+    {
+      "x_mm": 745000,
+      "y_mm": 350000,
+      "w_mm": 120000,
+      "h_mm": 140000,
+      "kind": "dense_forest"
+    },
+    {
+      "x_mm": 135000,
+      "y_mm": 510000,
+      "w_mm": 120000,
+      "h_mm": 140000,
+      "kind": "dense_forest"
+    },
+    {
+      "x_mm": 605000,
+      "y_mm": 190000,
+      "w_mm": 90000,
+      "h_mm": 70000,
+      "kind": "forest_approach"
+    },
+    {
+      "x_mm": 305000,
+      "y_mm": 740000,
+      "w_mm": 90000,
+      "h_mm": 70000,
+      "kind": "forest_approach"
+    }
+  ],
+  "ridge": [
+    {
+      "x_mm": 195000,
+      "y_mm": 370000,
+      "w_mm": 110000,
+      "h_mm": 110000,
+      "kind": "heavy_ridge_crest"
+    },
+    {
+      "x_mm": 695000,
+      "y_mm": 520000,
+      "w_mm": 110000,
+      "h_mm": 110000,
+      "kind": "heavy_ridge_crest"
+    }
+  ],
+  "content_hash": "9fe488631cdcc6656ba98afe0fb8fc3cc324777317230c343a937be315bb32d2"
+}
