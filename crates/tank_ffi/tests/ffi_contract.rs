@@ -145,8 +145,8 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         assert!(bufs.obs_enemy_mask.iter().all(|&m| m == 0));
         assert!(bufs.obs_enemy.iter().all(|&v| v == 0.0));
 
-        let mut dummy_actions = vec![0u8; 20 * TANK_ACTION_DIM];
-        for chunk in dummy_actions.chunks_exact_mut(4) {
+        let mut dummy_actions = [0u8; 20 * TANK_ACTION_DIM];
+        for chunk in dummy_actions.as_chunks_mut::<4>().0 {
             chunk[0] = 0;
             chunk[1] = 2;
             chunk[2] = 0;
@@ -178,7 +178,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs2, &mut info),
             TANK_OK
         );
-        let mut rb_actions = vec![0u8; 20 * TANK_ACTION_DIM];
+        let mut rb_actions = [0u8; 20 * TANK_ACTION_DIM];
         for _ in 0..2_400 {
             assert_eq!(
                 tank_env_rule_bot_actions(handle, 0, rb_actions.as_mut_ptr(), rb_actions.len()),
