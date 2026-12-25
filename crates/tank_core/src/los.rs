@@ -41,6 +41,7 @@ impl LosCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn query_or_update(
         &mut self,
         map: &MapGrid,

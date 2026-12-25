@@ -151,7 +151,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                 dspec.half_length_mm as i64,
                 dspec.half_width_mm as i64,
             ) {
-                if best.map_or(true, |(_, b)| hit.t_q15 < b.t_q15) {
+                if best.is_none_or(|(_, b)| hit.t_q15 < b.t_q15) {
                     best = Some((ti, hit));
                 }
             }
@@ -159,7 +159,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
 
         // If terrain blocker is hit before (or at the same t as) any tank OBB, shell stops at terrain.
         if let Some(tt) = terrain_t {
-            if best.map_or(true, |(_, b)| tt <= b.t_q15) {
+            if best.is_none_or(|(_, b)| tt <= b.t_q15) {
                 state.projectiles[pi].active = false;
                 continue;
             }
@@ -175,7 +175,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             // Compute 2D horizontal impact angle relative to exact struck plate outward normal
             let plate_normal = state.hull_brads[ti].wrapping_add(hit.plate_normal_offset_brads);
             let incoming_rev = p.heading_brads.wrapping_add(32_768);
-            let mut impact_ang = angle_diff_brads(incoming_rev, plate_normal).abs() as u16;
+            let mut impact_ang = angle_diff_brads(incoming_rev, plate_normal).unsigned_abs() as u16;
             if impact_ang > 16_384 {
                 impact_ang = 32_768u16.saturating_sub(impact_ang).min(16_384);
             }
@@ -270,8 +270,9 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                 let dist = distance_mm(state.x_mm[o], state.y_mm[o], state.x_mm[e], state.y_mm[e]);
                 let ospec = spec_for(state.class[o]);
                 let view_mm = ospec.view_range_mm as i64;
-                if state.fired_this_tick[e] && dist <= FIRING_REVEAL_RANGE_MM {
-                    if state.los.query_or_update(
+                if state.fired_this_tick[e]
+                    && dist <= FIRING_REVEAL_RANGE_MM
+                    && state.los.query_or_update(
                         map,
                         o,
                         state.x_mm[o],
@@ -280,13 +281,13 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                         state.x_mm[e],
                         state.y_mm[e],
                         true,
-                    ) {
-                        spotted = true;
-                        break;
-                    }
+                    )
+                {
+                    spotted = true;
+                    break;
                 }
-                if dist <= view_mm {
-                    if state.los.query_or_update(
+                if dist <= view_mm
+                    && state.los.query_or_update(
                         map,
                         o,
                         state.x_mm[o],
@@ -295,10 +296,10 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                         state.x_mm[e],
                         state.y_mm[e],
                         force_geom,
-                    ) {
-                        spotted = true;
-                        break;
-                    }
+                    )
+                {
+                    spotted = true;
+                    break;
                 }
             }
             if spotted {

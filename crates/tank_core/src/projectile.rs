@@ -106,6 +106,7 @@ pub struct SweptHit {
 
 /// Deterministic integer swept-segment vs oriented bounding box (OBB) intersection.
 /// Prevents tunneling when AP shell moves 26.67 m/tick across a 6.2 m Light tank.
+#[allow(clippy::too_many_arguments)]
 pub fn swept_segment_vs_obb(
     p0_x: i64,
     p0_y: i64,
