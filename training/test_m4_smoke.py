@@ -1,13 +1,14 @@
-"""TankVex M4 Smoke & Contract Verification Tests.
+"""TankVex M4 Smoke & Contract Verification Tests (v2).
 
 Tests:
 1. Numerical equivalence: `TankActorNet.forward_sequence` vs step-by-step `TankActorNet.forward`
    across random done resets and alive masks (`max_abs_diff < 1e-5`).
 2. Short BC warm-start (`bc_train_on_buffer`) strictly reduces masked 4-head CE loss and handles
-   dead tanks + episode done boundaries cleanly; `MAPPOConfig` records BC & draw_penalty metadata.
-3. CTDE MAPPO GAE + PPO update (actor-frozen critic warmup vs unfrozen actor update, finite loss).
-4. Wilson 95% CI & M4 anti-collapse promotion gate logic.
-5. Immutable CheckpointRegistry (rejects overwrite of existing checkpoint ID).
+   dead tanks + episode done boundaries cleanly; `MAPPOConfig` v2 defaults match locked contract.
+3. Mirrored Team 0 / Team 1 slot indexing (`build_team_slots` & `slice_team_obs`).
+4. CTDE MAPPO GAE + PPO update (actor-frozen critic warmup vs unfrozen actor update, finite loss).
+5. Wilson 95% CI & M4 anti-collapse promotion gate logic.
+6. Immutable CheckpointRegistry (rejects overwrite of existing checkpoint ID).
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from training.mappo import (  # noqa: E402
 )
 from training.models import TankActorNet, TankCentralCriticNet  # noqa: E402
 from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
+from training.train_m4_kaggle import build_team_slots, slice_team_obs  # noqa: E402
 
 
 def test_forward_sequence_parity() -> None:
@@ -63,46 +65,56 @@ def test_forward_sequence_parity() -> None:
             self_vec, terrain, ally_tokens, ally_mask, enemy_tokens, enemy_mask, global_vec, h0, dones
         )
 
-        h = h0.clone()
-        ref_m, ref_s, ref_t, ref_f = [], [], [], []
-        for t in range(t_len):
-            if t > 0:
-                h = h * (1.0 - dones[t - 1]).unsqueeze(-1)
-            m, s, tg, f, h = actor(
-                self_vec[t],
-                terrain[t],
-                ally_tokens[t],
-                ally_mask[t],
-                enemy_tokens[t],
-                enemy_mask[t],
-                global_vec[t],
-                h,
-            )
-            ref_m.append(m)
-            ref_s.append(s)
-            ref_t.append(tg)
-            ref_f.append(f)
+    h = h0.clone()
+    ref_m, ref_s, ref_t, ref_f = [], [], [], []
+    for t in range(t_len):
+        if t > 0:
+            h = h * (1.0 - dones[t - 1]).unsqueeze(-1)
+        m, s, tg, f, h = actor(
+            self_vec[t],
+            terrain[t],
+            ally_tokens[t],
+            ally_mask[t],
+            enemy_tokens[t],
+            enemy_mask[t],
+            global_vec[t],
+            h,
+        )
+        ref_m.append(m)
+        ref_s.append(s)
+        ref_t.append(tg)
+        ref_f.append(f)
 
-        diffs = [
-            (seq_m - torch.stack(ref_m, dim=0)).abs().max().item(),
-            (seq_s - torch.stack(ref_s, dim=0)).abs().max().item(),
-            (seq_t - torch.stack(ref_t, dim=0)).abs().max().item(),
-            (seq_f - torch.stack(ref_f, dim=0)).abs().max().item(),
-            (seq_h - h).abs().max().item(),
-        ]
-        max_diff = max(diffs)
-        assert max_diff < 1e-5, f"forward_sequence parity drift: max_diff={max_diff:.2e}"
+    diffs = [
+        (seq_m - torch.stack(ref_m, dim=0)).abs().max().item(),
+        (seq_s - torch.stack(ref_s, dim=0)).abs().max().item(),
+        (seq_t - torch.stack(ref_t, dim=0)).abs().max().item(),
+        (seq_f - torch.stack(ref_f, dim=0)).abs().max().item(),
+        (seq_h - h).abs().max().item(),
+    ]
+    max_diff = max(diffs)
+    assert max_diff < 1e-5, f"forward_sequence parity drift: max_diff={max_diff:.2e}"
 
 
 def test_bc_warmstart_and_config() -> None:
-    """Catching test: BC warm-start reduces 4-head masked CE loss with dead tanks & done resets."""
+    """Catching test: BC warm-start reduces 4-head masked CE loss & v2 MAPPOConfig locks hold."""
     torch.manual_seed(99)
     np.random.seed(99)
-    cfg = MAPPOConfig(bc_steps=16, bc_epochs=8, bc_lr=3e-3, bc_seed=7001, draw_penalty=0.35)
+    default_cfg = MAPPOConfig()
+    assert default_cfg.gamma == 0.997
+    assert default_cfg.rollout_steps == 256
+    assert default_cfg.actor_lr == 1e-4
+    assert default_cfg.entropy_start == 0.01
+    assert default_cfg.entropy_end == 0.003
+    assert default_cfg.critic_warmup_updates == 15
+    assert default_cfg.mirror_teams is True
+    assert 0.25 <= default_cfg.draw_penalty <= 0.35
+
+    cfg = MAPPOConfig(bc_steps=16, bc_epochs=8, bc_lr=3e-3, bc_seed=7001, draw_penalty=0.30)
     d_cfg = cfg.to_dict()
-    for key in ("bc_steps", "bc_epochs", "bc_lr", "bc_seed", "draw_penalty"):
+    for key in ("bc_steps", "bc_epochs", "bc_lr", "bc_seed", "draw_penalty", "mirror_teams"):
         assert key in d_cfg, f"Missing config key: {key}"
-    assert d_cfg["draw_penalty"] == 0.35 and d_cfg["bc_seed"] == 7001
+    assert d_cfg["draw_penalty"] == 0.30 and d_cfg["bc_seed"] == 7001
 
     t_len, e_n, n_a = 16, 4, 2
     s_vec = np.zeros((t_len, e_n, n_a, 24), dtype=np.float32)
@@ -140,6 +152,32 @@ def test_bc_warmstart_and_config() -> None:
     assert np.isfinite(stats["bc_loss_init"]) and np.isfinite(stats["bc_loss_final"])
     assert stats["bc_loss_final"] < stats["bc_loss_init"] * 0.6, f"BC did not converge: {stats}"
     assert stats["bc_acc_fire"] > 0.8, f"BC fire accuracy too low: {stats}"
+
+
+def test_mirrored_team_slots() -> None:
+    """Catching test: mirrored Team 0/1 slot slicing selects [0,2] on even envs and [1,3] on odd."""
+    env_teams, my_slots, my_rep = build_team_slots(num_envs=4, n_per_team=2, mirror_teams=True)
+    assert env_teams.tolist() == [0, 1, 0, 1]
+    assert my_slots.tolist() == [[0, 2], [1, 3], [0, 2], [1, 3]]
+    assert my_rep.tolist() == [0, 1, 0, 1]
+
+    fake_obs = {
+        "self_vec": np.arange(4 * 20 * 24, dtype=np.float32).reshape(4, 20, 24),
+        "terrain": np.zeros((4, 20, 16), dtype=np.float32),
+        "ally_tokens": np.zeros((4, 20, 9, 15), dtype=np.float32),
+        "ally_mask": np.ones((4, 20, 9), dtype=np.uint8),
+        "enemy_tokens": np.zeros((4, 20, 10, 17), dtype=np.float32),
+        "enemy_mask": np.zeros((4, 20, 10), dtype=np.uint8),
+        "global_vec": np.zeros((4, 20, 7), dtype=np.float32),
+        "action_masks": np.ones((4, 20, 26), dtype=np.uint8),
+    }
+    s_v, _, _, a_m, _, _, _, am = slice_team_obs(fake_obs, my_slots)
+    assert s_v.shape == (4, 2, 24)
+    assert a_m.dtype == np.float32 and am.dtype == np.float32
+    assert np.array_equal(s_v[0, 0], fake_obs["self_vec"][0, 0])
+    assert np.array_equal(s_v[0, 1], fake_obs["self_vec"][0, 2])
+    assert np.array_equal(s_v[1, 0], fake_obs["self_vec"][1, 1])
+    assert np.array_equal(s_v[1, 1], fake_obs["self_vec"][1, 3])
 
 
 def test_mappo_warmup_and_update() -> None:
@@ -239,7 +277,7 @@ def test_registry_and_promotion_gate() -> None:
             sim_commit="95e8e2f4",
             abi_version=1,
             obs_schema_version=11,
-            config={"lr": 3e-4},
+            config={"lr": 1e-4},
             seed_suite_version="m4_2v2_het_v1",
             opponent_pool=["Brawler", "Flanker", "Defensive", "SniperOverwatch"],
             gauntlet_metrics=pass_metrics,
@@ -256,7 +294,7 @@ def test_registry_and_promotion_gate() -> None:
                 sim_commit="95e8e2f4",
                 abi_version=1,
                 obs_schema_version=11,
-                config={"lr": 3e-4},
+                config={"lr": 1e-4},
                 seed_suite_version="m4_2v2_het_v1",
                 opponent_pool=["Brawler"],
                 gauntlet_metrics=pass_metrics,
@@ -272,10 +310,11 @@ def test_registry_and_promotion_gate() -> None:
 def main() -> None:
     test_forward_sequence_parity()
     test_bc_warmstart_and_config()
+    test_mirrored_team_slots()
     test_mappo_warmup_and_update()
     test_registry_and_promotion_gate()
     has_lib = default_lib_path(REPO_ROOT).exists()
-    print(f"M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok ffi_cdylib_present={has_lib}")
+    print(f"M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok ffi_cdylib_present={has_lib}")
 
 
 if __name__ == "__main__":

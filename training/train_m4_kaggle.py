@@ -1,14 +1,13 @@
-"""TankVex M4 Reproducible Kaggle GPU T4 / Local CTDE MAPPO Training Runner.
+"""TankVex M4 Reproducible Kaggle GPU T4 / Local CTDE MAPPO Training Runner (v2).
 
 Features:
 - Fail-fast C ABI shared library check (builds `tank_ffi` if cargo is present; no silent fallback)
-- Optional short Behavioral Cloning (BC) warm-start from 4 fog-safe RuleBots as weight initialization
-  only (BC loss = 0 during MAPPO; demo seed & config recorded in immutable registry)
-- Training-only timeout draw penalty (`--draw-penalty`, default 0.35; official gauntlet draw stays 0.0)
-- Heterogeneous 2v2 curriculum against 4 RuleBot personalities with mirrored sides
-- Decomposed reward logging (`r_win`, `r_hp`, `r_ff`, `r_total`) + `env_steps_s` & `gauntlet_s`
-- Dual-Arm hyperparam CLI knobs (`--actor-lr`, `--critic-lr`, `--entropy-start`, `--entropy-end`,
-  `--ff-weight`, `--draw-penalty`, `--bc-steps`, `--bc-epochs`, `--eval-batch-size`, `--autosave-every`)
+- Mirrored Team 0 / Team 1 training in BOTH BC warm-start and MAPPO rollouts (50% Team 0, 50% Team 1)
+- Long-horizon credit assignment (`--gamma 0.997`, `--rollout-steps 256`)
+- Longer Behavioral Cloning warm-start (`--bc-steps 1536`) + mandatory `u00000` pure-BC gauntlet eval
+- Anti-unlearning MAPPO defaults (`--warmup-updates 15`, `--entropy-start 0.01`, `--entropy-end 0.003`,
+  `--actor-lr 1e-4`)
+- Training-only timeout draw penalty (`--draw-penalty 0.30`, kept in 0.25-0.35; official gauntlet draw 0.0)
 - Resume from immutable checkpoint (`--resume`)
 - Periodic vectorized 4-personality mini-gauntlet eval, immutable registry write, & lazy ONNX export
 """
@@ -92,12 +91,57 @@ def resolve_device(device_arg: str) -> torch.device:
     return torch.device(device_arg)
 
 
+def build_team_slots(
+    num_envs: int,
+    n_per_team: int,
+    mirror_teams: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns (env_teams[E], my_slots[E, N_a], my_rep_slot[E]) for Team 0/1 mirrored training."""
+    env_teams = np.array(
+        [ei % 2 if mirror_teams else 0 for ei in range(num_envs)],
+        dtype=np.int64,
+    )
+    my_slots = np.stack(
+        [np.arange(int(t), 2 * n_per_team, 2, dtype=np.int64) for t in env_teams],
+        axis=0,
+    )
+    my_rep_slot = my_slots[:, 0].copy()
+    return env_teams, my_slots, my_rep_slot
+
+
+def slice_team_obs(
+    obs: Dict[str, np.ndarray],
+    my_slots: np.ndarray,
+) -> Tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Slices per-env controlled team observations [E, N_a, ...] supporting mirrored Team 0/1."""
+    env_idx = np.arange(my_slots.shape[0], dtype=np.int64)[:, None]
+    return (
+        obs["self_vec"][env_idx, my_slots],
+        obs["terrain"][env_idx, my_slots],
+        obs["ally_tokens"][env_idx, my_slots],
+        obs["ally_mask"][env_idx, my_slots].astype(np.float32),
+        obs["enemy_tokens"][env_idx, my_slots],
+        obs["enemy_mask"][env_idx, my_slots].astype(np.float32),
+        obs["global_vec"][env_idx, my_slots],
+        obs["action_masks"][env_idx, my_slots].astype(np.float32),
+    )
+
+
 def collect_bc_demos(
     vec: TankVexVecEnv,
     cfg: MAPPOConfig,
-    my_idx: np.ndarray,
+    my_slots: np.ndarray,
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
-    """Collects fog-safe 4-personality RuleBot demonstrations for short BC weight initialization."""
+    """Collects mirrored Team 0/1 fog-safe 4-personality RuleBot demos for BC initialization."""
     steps = cfg.bc_steps
     e_n = cfg.num_envs
     n_a = cfg.n_per_team
@@ -131,22 +175,23 @@ def collect_bc_demos(
     )
 
     for t in range(steps):
-        obs_buf["self_vec"][t] = obs["self_vec"][:, my_idx]
-        obs_buf["terrain"][t] = obs["terrain"][:, my_idx]
-        obs_buf["ally_tokens"][t] = obs["ally_tokens"][:, my_idx]
-        obs_buf["ally_mask"][t] = obs["ally_mask"][:, my_idx].astype(np.float32)
-        obs_buf["enemy_tokens"][t] = obs["enemy_tokens"][:, my_idx]
-        obs_buf["enemy_mask"][t] = obs["enemy_mask"][:, my_idx].astype(np.float32)
-        obs_buf["global_vec"][t] = obs["global_vec"][:, my_idx]
-        obs_buf["action_masks"][t] = obs["action_masks"][:, my_idx].astype(np.float32)
+        s_v, ter, a_t, a_m, e_t, e_m, g_v, am = slice_team_obs(obs, my_slots)
+        obs_buf["self_vec"][t] = s_v
+        obs_buf["terrain"][t] = ter
+        obs_buf["ally_tokens"][t] = a_t
+        obs_buf["ally_mask"][t] = a_m
+        obs_buf["enemy_tokens"][t] = e_t
+        obs_buf["enemy_mask"][t] = e_m
+        obs_buf["global_vec"][t] = g_v
+        obs_buf["action_masks"][t] = am
 
         full_actions = np.zeros((e_n, 20, 4), dtype=np.uint8)
         for ei, env in enumerate(vec.envs):
             rb_opp = env.rule_bot_actions(personality_mode=opp_p[ei]).copy()
             rb_demo = env.rule_bot_actions(personality_mode=demo_p[ei]).copy()
             full_actions[ei] = rb_opp
-            full_actions[ei, my_idx] = rb_demo[my_idx]
-            actions_buf[t, ei] = rb_demo[my_idx]
+            full_actions[ei, my_slots[ei]] = rb_demo[my_slots[ei]]
+            actions_buf[t, ei] = rb_demo[my_slots[ei]]
 
         next_obs, _, dones, _ = vec.step(full_actions, ticks_per_step=6)
         dones_buf[t] = dones.astype(np.float32)
@@ -173,6 +218,66 @@ def collect_bc_demos(
     return obs_buf, actions_buf, dones_buf
 
 
+def run_and_register_gauntlet(
+    update_step: int,
+    trainer: MAPPOTrainer,
+    cfg: MAPPOConfig,
+    device: torch.device,
+    registry: CheckpointRegistry,
+    sim_commit: str,
+    args: argparse.Namespace,
+) -> None:
+    prev_champ: Optional[TankActorNet] = None
+    champ_path = registry.latest_champion_weights()
+    if champ_path is not None:
+        prev_champ = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
+        c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
+        prev_champ.load_state_dict(c_state["actor"])
+
+    t_g = time.perf_counter()
+    metrics, audit, replays = evaluate_gauntlet(
+        actor=trainer.actor,
+        device=device,
+        seeds=tuple(range(1001, 1001 + args.eval_seeds)),
+        n_per_team=cfg.n_per_team,
+        opponent_actor=prev_champ,
+        batch_size=args.eval_batch_size,
+    )
+    gauntlet_s = time.perf_counter() - t_g
+    gate = evaluate_promotion_gate(
+        metrics,
+        prev_champion_wr=metrics["vs_prev_champion_win_rate"],
+    )
+    ckpt_id = f"m4_u{int(update_step):05d}_{sim_commit}"
+    manifest_path = registry.register(
+        ckpt_id=ckpt_id,
+        trainer_state=trainer.state_dict(),
+        sim_commit=sim_commit,
+        abi_version=EXPECTED_ABI_VERSION,
+        obs_schema_version=EXPECTED_OBS_SCHEMA_VERSION,
+        config=cfg.to_dict(),
+        seed_suite_version=SEED_SUITE_VERSION,
+        opponent_pool=list(PERSONALITIES.keys()),
+        gauntlet_metrics=metrics,
+        behavior_audit=audit,
+        replay_samples=replays,
+        promotion_gate=gate,
+    )
+    print(
+        f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
+        f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
+        f"fire={audit['fire_utilization_rate']:.4f} draw={metrics['draw_rate']:.3f} "
+        f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
+        f"manifest={manifest_path}",
+        flush=True,
+    )
+    if gate["promoted"] and args.export_onnx_on_promote:
+        from training.export_onnx import export_and_benchmark
+
+        onnx_out = manifest_path.parent / "tank_actor_b20_fp32.onnx"
+        export_and_benchmark(onnx_out, batch_size=20, hidden_dim=cfg.hidden_dim)
+
+
 def train_m4(args: argparse.Namespace) -> None:
     ensure_cdylib()
     device = resolve_device(args.device)
@@ -183,6 +288,7 @@ def train_m4(args: argparse.Namespace) -> None:
         num_envs=args.num_envs,
         rollout_steps=args.rollout_steps,
         n_per_team=args.n_per_team,
+        gamma=args.gamma,
         ppo_epochs=args.ppo_epochs,
         num_minibatches=args.num_minibatches,
         actor_lr=args.actor_lr,
@@ -196,6 +302,7 @@ def train_m4(args: argparse.Namespace) -> None:
         bc_epochs=args.bc_epochs if args.resume is None else 0,
         bc_lr=args.bc_lr,
         bc_seed=args.bc_seed,
+        mirror_teams=True,
         seed=args.seed,
     )
 
@@ -216,12 +323,15 @@ def train_m4(args: argparse.Namespace) -> None:
 
     vec = TankVexVecEnv(num_envs=cfg.num_envs)
     buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
-    my_idx = np.arange(0, 2 * cfg.n_per_team, 2, dtype=np.int64)  # Team 0 slots
+    _, my_slots, my_rep_slot = build_team_slots(
+        cfg.num_envs, cfg.n_per_team, mirror_teams=cfg.mirror_teams
+    )
+    env_idx_1d = np.arange(cfg.num_envs, dtype=np.int64)
 
     try:
         if cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None:
             t_bc = time.perf_counter()
-            bc_obs, bc_acts, bc_dones = collect_bc_demos(vec, cfg, my_idx)
+            bc_obs, bc_acts, bc_dones = collect_bc_demos(vec, cfg, my_slots)
             bc_stats = bc_train_on_buffer(
                 actor=trainer.actor,
                 obs_buf=bc_obs,
@@ -236,11 +346,15 @@ def train_m4(args: argparse.Namespace) -> None:
             bc_wall_s = time.perf_counter() - t_bc
             print(
                 f"M4_BC_WARMSTART steps={cfg.bc_steps} epochs={cfg.bc_epochs} seed={cfg.bc_seed} "
-                f"loss_init={bc_stats['bc_loss_init']:.4f} loss_final={bc_stats['bc_loss_final']:.4f} "
-                f"acc_move={bc_stats['bc_acc_move']:.3f} acc_target={bc_stats['bc_acc_target']:.3f} "
+                f"mirror=1 loss_init={bc_stats['bc_loss_init']:.4f} "
+                f"loss_final={bc_stats['bc_loss_final']:.4f} "
+                f"acc_move={bc_stats['bc_acc_move']:.3f} "
+                f"acc_target={bc_stats['bc_acc_target']:.3f} "
                 f"acc_fire={bc_stats['bc_acc_fire']:.3f} bc_wall_s={bc_wall_s:.2f}",
                 flush=True,
             )
+            # Mandatory pure-BC baseline eval at u00000 before MAPPO Update 1
+            run_and_register_gauntlet(0, trainer, cfg, device, registry, sim_commit, args)
 
         rng = np.random.default_rng(args.seed)
         env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
@@ -264,19 +378,13 @@ def train_m4(args: argparse.Namespace) -> None:
             trainer.critic.eval()
 
             for _ in range(cfg.rollout_steps):
-                # Slice Team 0 observations [E, N_a, ...]
-                s_vec = obs["self_vec"][:, my_idx]
-                ter = obs["terrain"][:, my_idx]
-                a_tok = obs["ally_tokens"][:, my_idx]
-                a_msk = obs["ally_mask"][:, my_idx].astype(np.float32)
-                e_tok = obs["enemy_tokens"][:, my_idx]
-                e_msk = obs["enemy_mask"][:, my_idx].astype(np.float32)
-                g_vec = obs["global_vec"][:, my_idx]
-                act_msk = obs["action_masks"][:, my_idx].astype(np.float32)
+                s_vec, ter, a_tok, a_msk, e_tok, e_msk, g_vec, act_msk = slice_team_obs(
+                    obs, my_slots
+                )
 
                 c_tok = obs["critic_tokens"]
                 c_msk = obs["critic_mask"].astype(np.float32)
-                c_glb = obs["global_vec"][:, 0]
+                c_glb = obs["global_vec"][env_idx_1d, my_rep_slot]
 
                 h_in_np = h_state.detach().cpu().numpy()
 
@@ -313,23 +421,22 @@ def train_m4(args: argparse.Namespace) -> None:
                 val_np = val_t.cpu().numpy()
                 h_state = h_next.reshape(cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
 
-                # Fill opponent (Team 1) via rotating 4 RuleBot personalities
+                # Fill opponent slots via rotating 4 RuleBot personalities; overwrite our mirrored team
                 full_actions = np.zeros((cfg.num_envs, 20, 4), dtype=np.uint8)
                 for ei, env in enumerate(vec.envs):
                     rb = env.rule_bot_actions(personality_mode=env_personalities[ei])
                     full_actions[ei] = rb
-                    full_actions[ei, my_idx] = act_np[ei].astype(np.uint8)
+                    full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
 
                 next_obs, rew, dones, infos = vec.step(full_actions, ticks_per_step=6)
 
                 # Training-only timeout draw penalty (official gauntlet eval draw remains 0.0)
-                r_win_train = rew["r_win"][:, 0].copy()
+                r_win_train = rew["r_win"][env_idx_1d, my_rep_slot].copy()
                 if cfg.draw_penalty != 0.0:
                     for ei in range(cfg.num_envs):
                         if dones[ei] and infos[ei]["done"] == 2 and infos[ei]["winner"] == 2:
                             r_win_train[ei] -= cfg.draw_penalty
 
-                # Team-0 shared rewards (slot 0 is always Team 0)
                 buf.add(
                     self_vec=s_vec,
                     terrain=ter,
@@ -346,8 +453,8 @@ def train_m4(args: argparse.Namespace) -> None:
                     actions=act_np,
                     logp=logp_np,
                     r_win=r_win_train,
-                    r_hp=rew["r_hp"][:, 0],
-                    r_ff=rew["r_ff"][:, 0],
+                    r_hp=rew["r_hp"][env_idx_1d, my_rep_slot],
+                    r_ff=rew["r_ff"][env_idx_1d, my_rep_slot],
                     values=val_np,
                     dones=dones.astype(np.float32),
                 )
@@ -377,7 +484,9 @@ def train_m4(args: argparse.Namespace) -> None:
                     trainer.critic(
                         torch.as_tensor(obs["critic_tokens"], device=device),
                         torch.as_tensor(obs["critic_mask"], dtype=torch.float32, device=device),
-                        torch.as_tensor(obs["global_vec"][:, 0], device=device),
+                        torch.as_tensor(
+                            obs["global_vec"][env_idx_1d, my_rep_slot], device=device
+                        ),
                     )
                     .squeeze(-1)
                     .cpu()
@@ -406,81 +515,36 @@ def train_m4(args: argparse.Namespace) -> None:
                 torch.save(trainer.state_dict(), str(autosave_path))
 
             if upd % args.eval_every == 0 or upd == args.total_updates:
-                prev_champ: Optional[TankActorNet] = None
-                champ_path = registry.latest_champion_weights()
-                if champ_path is not None:
-                    prev_champ = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
-                    c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
-                    prev_champ.load_state_dict(c_state["actor"])
-
-                t_g = time.perf_counter()
-                metrics, audit, replays = evaluate_gauntlet(
-                    actor=trainer.actor,
-                    device=device,
-                    seeds=tuple(range(1001, 1001 + args.eval_seeds)),
-                    n_per_team=cfg.n_per_team,
-                    opponent_actor=prev_champ,
-                    batch_size=args.eval_batch_size,
+                run_and_register_gauntlet(
+                    int(stats["update_step"]), trainer, cfg, device, registry, sim_commit, args
                 )
-                gauntlet_s = time.perf_counter() - t_g
-                gate = evaluate_promotion_gate(
-                    metrics,
-                    prev_champion_wr=metrics["vs_prev_champion_win_rate"],
-                )
-                ckpt_id = f"m4_u{int(stats['update_step']):05d}_{sim_commit}"
-                manifest_path = registry.register(
-                    ckpt_id=ckpt_id,
-                    trainer_state=trainer.state_dict(),
-                    sim_commit=sim_commit,
-                    abi_version=EXPECTED_ABI_VERSION,
-                    obs_schema_version=EXPECTED_OBS_SCHEMA_VERSION,
-                    config=cfg.to_dict(),
-                    seed_suite_version=SEED_SUITE_VERSION,
-                    opponent_pool=list(PERSONALITIES.keys()),
-                    gauntlet_metrics=metrics,
-                    behavior_audit=audit,
-                    replay_samples=replays,
-                    promotion_gate=gate,
-                )
-                print(
-                    f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
-                    f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
-                    f"fire={audit['fire_utilization_rate']:.4f} draw={metrics['draw_rate']:.3f} "
-                    f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
-                    f"manifest={manifest_path}",
-                    flush=True,
-                )
-                if gate["promoted"] and args.export_onnx_on_promote:
-                    from training.export_onnx import export_and_benchmark
-
-                    onnx_out = manifest_path.parent / "tank_actor_b20_fp32.onnx"
-                    export_and_benchmark(onnx_out, batch_size=20, hidden_dim=cfg.hidden_dim)
     finally:
         vec.close()
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="TankVex M4 CTDE MAPPO Kaggle T4 Runner")
+    p = argparse.ArgumentParser(description="TankVex M4 CTDE MAPPO Kaggle T4 Runner (v2)")
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--num-envs", type=int, default=32)
-    p.add_argument("--rollout-steps", type=int, default=128)
+    p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--n-per-team", type=int, default=2)
+    p.add_argument("--gamma", type=float, default=0.997)
     p.add_argument("--ppo-epochs", type=int, default=6)
     p.add_argument("--num-minibatches", type=int, default=4)
-    p.add_argument("--actor-lr", type=float, default=3e-4)
+    p.add_argument("--actor-lr", type=float, default=1e-4)
     p.add_argument("--critic-lr", type=float, default=5e-4)
-    p.add_argument("--entropy-start", type=float, default=0.03)
-    p.add_argument("--entropy-end", type=float, default=0.005)
+    p.add_argument("--entropy-start", type=float, default=0.01)
+    p.add_argument("--entropy-end", type=float, default=0.003)
     p.add_argument("--ff-weight", type=float, default=0.5)
-    p.add_argument("--draw-penalty", type=float, default=0.35)
-    p.add_argument("--bc-steps", type=int, default=512)
+    p.add_argument("--draw-penalty", type=float, default=0.30)
+    p.add_argument("--bc-steps", type=int, default=1536)
     p.add_argument("--bc-epochs", type=int, default=15)
     p.add_argument("--bc-lr", type=float, default=1e-3)
     p.add_argument("--bc-seed", type=int, default=7001)
-    p.add_argument("--warmup-updates", type=int, default=5)
-    p.add_argument("--total-updates", type=int, default=200)
-    p.add_argument("--eval-every", type=int, default=25)
-    p.add_argument("--eval-seeds", type=int, default=4)
+    p.add_argument("--warmup-updates", type=int, default=15)
+    p.add_argument("--total-updates", type=int, default=150)
+    p.add_argument("--eval-every", type=int, default=50)
+    p.add_argument("--eval-seeds", type=int, default=8)
     p.add_argument("--eval-batch-size", type=int, default=16)
     p.add_argument("--autosave-every", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)

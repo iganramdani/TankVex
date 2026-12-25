@@ -1,13 +1,13 @@
-"""TankVex M4 CTDE MAPPO Trainer (Locked Contract).
+"""TankVex M4 CTDE MAPPO Trainer (Locked Contract v2).
 
 Implements:
 - Shared fog-safe GRU Actor (`TankActorNet`) + Training-only Centralized Critic (`TankCentralCriticNet`)
 - Optional short BC warm-start (`bc_train_on_buffer`) as weight initialization only (BC loss = 0 during MAPPO)
 - Vectorized `[T*B]` pre-encoding before GRUCell loop for fast CUDA throughput
-- GAE (lambda=0.95, gamma=0.99 per 5 Hz decision step)
+- GAE (lambda=0.95, gamma=0.997 per 5 Hz decision step, rollout_steps=256 for long-horizon credit)
 - PPO clip (0.2), epochs (5-10, default 6), minibatch by envs (preserves GRU sequence continuity)
-- Linear entropy decay, value clipping + running return normalization, grad clip (0.5)
-- Curriculum transition Critic Warmup (actor frozen) + temporary actor LR scaling
+- Linear entropy decay (0.01 -> 0.003), value clipping + running return normalization, grad clip (0.5)
+- Curriculum transition Critic Warmup (actor frozen, default 15 updates) + temporary actor LR scaling
 - Strict 4-head action masking and dead-tank gradient masking
 """
 
@@ -40,29 +40,30 @@ from training.models import (
 @dataclass
 class MAPPOConfig:
     num_envs: int = 32
-    rollout_steps: int = 128
+    rollout_steps: int = 256
     n_per_team: int = 2
-    gamma: float = 0.99
+    gamma: float = 0.997
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     value_clip_eps: float = 0.2
     ppo_epochs: int = 6
     num_minibatches: int = 4  # Split along env dimension to preserve GRU sequence
-    actor_lr: float = 3e-4
+    actor_lr: float = 1e-4
     critic_lr: float = 5e-4
-    entropy_start: float = 0.03
-    entropy_end: float = 0.005
+    entropy_start: float = 0.01
+    entropy_end: float = 0.003
     value_loss_coef: float = 0.5
     max_grad_norm: float = 0.5
-    critic_warmup_updates: int = 5
+    critic_warmup_updates: int = 15
     post_warmup_actor_lr_scale: float = 0.5
     post_warmup_updates: int = 10
     ff_weight: float = 0.5
-    draw_penalty: float = 0.35
+    draw_penalty: float = 0.30
     bc_steps: int = 0
     bc_epochs: int = 0
     bc_lr: float = 1e-3
     bc_seed: int = 7001
+    mirror_teams: bool = True
     hidden_dim: int = 128
     seed: int = 42
 
@@ -302,7 +303,7 @@ def bc_train_on_buffer(
 
 
 class RolloutBuffer:
-    """Preallocated rollout buffer for Team-0 controlled tanks across E parallel envs."""
+    """Preallocated rollout buffer for mirrored Team-0/Team-1 controlled tanks across E envs."""
 
     def __init__(self, steps: int, num_envs: int, n_agents: int, hidden_dim: int) -> None:
         self.steps = steps
