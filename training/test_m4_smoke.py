@@ -18,7 +18,9 @@ Tests:
 
 from __future__ import annotations
 
+import argparse
 import copy
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -42,9 +44,14 @@ from training.models import TankActorNet, TankCentralCriticNet  # noqa: E402
 from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
 from training.train_m4_kaggle import (  # noqa: E402
     build_team_slots,
+    check_midrun_pruner_gate,
+    check_post_bc_gate,
+    check_u00000_gate,
+    collect_bc_demos,
     evaluate_full_burn_scorecard,
     format_trajectory_row,
     slice_team_obs,
+    write_run_manifest,
 )
 
 
@@ -460,7 +467,255 @@ def test_registry_and_promotion_gate() -> None:
             pass
 
 
+def test_v3_1_bc_illegal_target_masking() -> None:
+    """Catching test: reproduces rule_bot.rs:132 illegal fire=1 when action_masks[25]==0.
+
+    Without legal-target masking, CE on -1e9 masked logit explodes to ~2.5e8.
+    With v3.1 per-head legal-target masking, loss stays finite (< 20.0), illegal_frac_fire
+    is logged (~0.25), and max_loss_guard raises RuntimeError when breached.
+    """
+    torch.manual_seed(77)
+    rng = np.random.default_rng(77)
+    t_steps, n_envs, n_a = 12, 4, 2
+    from training.models import (
+        ACTION_MASK_DIM,
+        ALLY_TOKEN_DIM,
+        ENEMY_TOKEN_DIM,
+        GLOBAL_DIM,
+        MAX_ALLY_SLOTS,
+        MAX_ENEMY_SLOTS,
+        SELF_DIM,
+        TERRAIN_DIM,
+    )
+    obs_buf = {
+        "self_vec": rng.standard_normal((t_steps, n_envs, n_a, SELF_DIM)).astype(np.float32),
+        "terrain": rng.standard_normal((t_steps, n_envs, n_a, TERRAIN_DIM)).astype(np.float32),
+        "ally_tokens": rng.standard_normal((t_steps, n_envs, n_a, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM)).astype(np.float32),
+        "ally_mask": np.ones((t_steps, n_envs, n_a, MAX_ALLY_SLOTS), dtype=np.float32),
+        "enemy_tokens": rng.standard_normal((t_steps, n_envs, n_a, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)).astype(np.float32),
+        "enemy_mask": np.ones((t_steps, n_envs, n_a, MAX_ENEMY_SLOTS), dtype=np.float32),
+        "global_vec": rng.standard_normal((t_steps, n_envs, n_a, GLOBAL_DIM)).astype(np.float32),
+        "action_masks": np.ones((t_steps, n_envs, n_a, ACTION_MASK_DIM), dtype=np.float32),
+    }
+    obs_buf["self_vec"][..., 11] = 1.0
+    actions_buf = np.zeros((t_steps, n_envs, n_a, 4), dtype=np.int64)
+    actions_buf[..., 0] = rng.integers(0, 9, size=(t_steps, n_envs, n_a))
+    actions_buf[..., 1] = rng.integers(0, 3, size=(t_steps, n_envs, n_a))
+    actions_buf[..., 2] = rng.integers(0, 12, size=(t_steps, n_envs, n_a))
+    actions_buf[..., 3] = 1
+    # 25% of frames have fire masked out (reload/cooldown) while expert still emits fire=1
+    obs_buf["action_masks"][0::4, :, :, 25] = 0.0
+    dones_buf = np.zeros((t_steps, n_envs), dtype=np.float32)
+
+    actor = TankActorNet(hidden_dim=64)
+    st = bc_train_on_buffer(
+        actor=actor,
+        obs_buf=obs_buf,
+        actions_buf=actions_buf,
+        dones_buf=dones_buf,
+        device=torch.device("cpu"),
+        epochs=3,
+        lr=1e-3,
+        num_minibatches=2,
+        chunk_len=6,
+        max_loss_guard=1e4,
+    )
+    assert st["bc_loss_init"] < 20.0, f"Masked illegal target exploded BC loss: {st['bc_loss_init']}"
+    assert st["bc_loss_final"] < 20.0
+    assert abs(st["bc_illegal_frac_fire"] - 0.25) < 1e-6, st["bc_illegal_frac_fire"]
+    assert st["bc_illegal_frac_move"] == 0.0
+    assert 0.0 <= st["bc_acc_speed"] <= 1.0
+
+    # Verify fail-fast guard raises RuntimeError when threshold is exceeded
+    tripped = False
+    try:
+        bc_train_on_buffer(
+            actor=TankActorNet(hidden_dim=64),
+            obs_buf=obs_buf,
+            actions_buf=actions_buf,
+            dones_buf=dones_buf,
+            device=torch.device("cpu"),
+            epochs=1,
+            max_loss_guard=0.01,
+        )
+    except RuntimeError:
+        tripped = True
+    assert tripped, "max_loss_guard failed to raise RuntimeError"
+
+
+def test_v3_1_fail_fast_gates_and_manifest() -> None:
+    """Catching test: 3-stage fail-fast gates & reproducible run_manifest.json."""
+    assert check_post_bc_gate({"bc_loss_init": 3.5, "bc_loss_final": 1.2}) is None
+    assert check_post_bc_gate({"bc_loss_init": 2.2e8, "bc_loss_final": 2.1e8}) is not None
+    assert check_post_bc_gate({"bc_loss_init": float("nan"), "bc_loss_final": 1.0}) is not None
+
+    assert check_u00000_gate({"stuck_step_rate": 0.04, "fire_utilization_rate": 0.025}) is None
+    assert check_u00000_gate({"stuck_step_rate": 0.45, "fire_utilization_rate": 0.035}) is not None
+    assert check_u00000_gate({"stuck_step_rate": 0.02, "fire_utilization_rate": 0.005}) is not None
+
+    assert (
+        check_midrun_pruner_gate(
+            {"fire_utilization_rate": 0.012, "disabled_by_ammo_count": 2},
+            {"explained_variance": 0.55},
+        )
+        is None
+    )
+    assert (
+        check_midrun_pruner_gate(
+            {"fire_utilization_rate": 0.001, "disabled_by_ammo_count": 0},
+            {"explained_variance": 0.55},
+        )
+        is not None
+    )
+    assert (
+        check_midrun_pruner_gate(
+            {"fire_utilization_rate": 0.012, "disabled_by_ammo_count": 35},
+            {"explained_variance": 0.55},
+        )
+        is not None
+    )
+    assert (
+        check_midrun_pruner_gate(
+            {"fire_utilization_rate": 0.012, "disabled_by_ammo_count": 0},
+            {"explained_variance": -0.8},
+        )
+        is not None
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = MAPPOConfig(num_envs=4, rollout_steps=8, hidden_dim=64)
+        ns = argparse.Namespace(fail_fast_gates=True, bc_only=False, save_bc_ckpt=None, load_bc_ckpt=None)
+        m_path = write_run_manifest(Path(tmp), "deadbeef", cfg, ns)
+        assert m_path.is_file()
+        data = json.loads(m_path.read_text(encoding="utf-8"))
+        assert data["sim_commit"] == "deadbeef"
+        assert data["fail_fast_gates"] is True
+        assert "training/mappo.py" in data["code_sha256"]
+
+
+def test_v3_1_live_ffi_bc_and_mappo() -> None:
+    """End-to-end Live-FFI integration gate (real Rust libtank_ffi.so + BC + MAPPO + Gauntlet)."""
+    from training.env_ffi import TankVexVecEnv
+    from training.eval_gauntlet import evaluate_gauntlet
+    from training.mappo import sample_masked_actions
+
+    torch.manual_seed(123)
+    np.random.seed(123)
+    device = torch.device("cpu")
+    cfg = MAPPOConfig(
+        num_envs=4,
+        rollout_steps=8,
+        n_per_team=2,
+        ppo_epochs=2,
+        num_minibatches=2,
+        bc_steps=16,
+        bc_epochs=2,
+        bc_seed=7001,
+        critic_warmup_updates=1,
+        hidden_dim=64,
+    )
+    actor = TankActorNet(hidden_dim=cfg.hidden_dim)
+    critic = TankCentralCriticNet(hidden_dim=cfg.hidden_dim)
+    trainer = MAPPOTrainer(actor, critic, cfg, device)
+
+    vec = TankVexVecEnv(num_envs=cfg.num_envs)
+    try:
+        _, my_slots, my_rep_slot = build_team_slots(cfg.num_envs, cfg.n_per_team, mirror_teams=True)
+        bc_obs, bc_acts, bc_dones = collect_bc_demos(vec, cfg, my_slots)
+        bc_stats = bc_train_on_buffer(
+            actor=trainer.actor,
+            obs_buf=bc_obs,
+            actions_buf=bc_acts,
+            dones_buf=bc_dones,
+            device=device,
+            epochs=cfg.bc_epochs,
+            lr=cfg.bc_lr,
+            num_minibatches=cfg.num_minibatches,
+            max_loss_guard=1e4,
+        )
+        assert bc_stats["bc_loss_init"] < 20.0, f"Live FFI BC loss_init exploded: {bc_stats}"
+        assert bc_stats["bc_loss_final"] < 20.0, f"Live FFI BC loss_final exploded: {bc_stats}"
+
+        buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
+        obs, _ = vec.reset(seeds=[101, 102, 103, 104], n_per_team=cfg.n_per_team)
+        h_state = torch.zeros((cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32)
+        env_idx_1d = np.arange(cfg.num_envs, dtype=np.int64)
+        for _ in range(cfg.rollout_steps):
+            s_vec, ter, a_tok, a_msk, e_tok, e_msk, g_vec, act_msk = slice_team_obs(obs, my_slots)
+            c_tok = obs["critic_tokens"]
+            c_msk = obs["critic_mask"].astype(np.float32)
+            c_glb = obs["global_vec"][env_idx_1d, my_rep_slot]
+            with torch.no_grad():
+                b_a = cfg.num_envs * cfg.n_per_team
+                act_t, logp_t, _, h_next = sample_masked_actions(
+                    trainer.actor,
+                    {
+                        "self_vec": torch.as_tensor(s_vec).reshape(b_a, -1),
+                        "terrain": torch.as_tensor(ter).reshape(b_a, -1),
+                        "ally_tokens": torch.as_tensor(a_tok).reshape(b_a, a_tok.shape[2], a_tok.shape[3]),
+                        "ally_mask": torch.as_tensor(a_msk).reshape(b_a, -1),
+                        "enemy_tokens": torch.as_tensor(e_tok).reshape(b_a, e_tok.shape[2], e_tok.shape[3]),
+                        "enemy_mask": torch.as_tensor(e_msk).reshape(b_a, -1),
+                        "global_vec": torch.as_tensor(g_vec).reshape(b_a, -1),
+                        "action_masks": torch.as_tensor(act_msk).reshape(b_a, -1),
+                    },
+                    h_state.reshape(b_a, cfg.hidden_dim),
+                )
+                val_t = trainer.critic(
+                    torch.as_tensor(c_tok), torch.as_tensor(c_msk), torch.as_tensor(c_glb)
+                ).squeeze(-1)
+            act_np = act_t.numpy().reshape(cfg.num_envs, cfg.n_per_team, 4)
+            full_actions = np.zeros((cfg.num_envs, 20, 4), dtype=np.uint8)
+            for ei, env in enumerate(vec.envs):
+                full_actions[ei] = env.rule_bot_actions(personality_mode=1 + (ei % 4))
+                full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
+            next_obs, rew, dones, _ = vec.step(full_actions, ticks_per_step=6)
+            buf.add(
+                self_vec=s_vec,
+                terrain=ter,
+                ally_tokens=a_tok,
+                ally_mask=a_msk,
+                enemy_tokens=e_tok,
+                enemy_mask=e_msk,
+                global_vec=g_vec,
+                action_masks=act_msk,
+                h_in=h_state.numpy(),
+                critic_tokens=c_tok,
+                critic_mask=c_msk,
+                critic_global=c_glb,
+                actions=act_np,
+                logp=logp_t.numpy().reshape(cfg.num_envs, cfg.n_per_team),
+                r_win=rew["r_win"][env_idx_1d, my_rep_slot],
+                r_hp=rew["r_hp"][env_idx_1d, my_rep_slot],
+                r_ff=rew["r_ff"][env_idx_1d, my_rep_slot],
+                values=val_t.numpy(),
+                dones=dones.astype(np.float32),
+            )
+            h_state = h_next.reshape(cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
+            obs = next_obs
+
+        buf.compute_gae(np.zeros((cfg.num_envs,), dtype=np.float32), cfg.gamma, cfg.gae_lambda)
+        st = trainer.update(buf, progress_frac=0.1)
+        assert np.isfinite(st["value_loss"]) and np.isfinite(st["policy_loss"])
+
+        metrics, audit, _ = evaluate_gauntlet(
+            actor=trainer.actor,
+            device=device,
+            seeds=(1001,),
+            n_per_team=cfg.n_per_team,
+            batch_size=4,
+        )
+        assert 0.0 <= metrics["aggregate_win_rate"] <= 1.0
+        assert 0.0 <= audit["stuck_step_rate"] <= 1.0
+    finally:
+        vec.close()
+
+
 def main() -> None:
+    p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
+    p.add_argument("--require-live-ffi", action="store_true")
+    args = p.parse_args()
+
     test_forward_sequence_parity()
     test_bc_warmstart_and_config()
     test_mirrored_team_slots()
@@ -470,10 +725,24 @@ def main() -> None:
     test_v3_grad_accum_equivalence()
     test_v3_scorecard_and_trajectory_summary()
     test_registry_and_promotion_gate()
+    test_v3_1_bc_illegal_target_masking()
+    test_v3_1_fail_fast_gates_and_manifest()
+
     has_lib = default_lib_path(REPO_ROOT).exists()
+    live_ffi_ok = False
+    if has_lib or args.require_live_ffi:
+        if not has_lib:
+            raise FileNotFoundError(
+                f"--require-live-ffi set but missing {default_lib_path(REPO_ROOT)}. "
+                "Run `cargo build --release -p tank_ffi` first."
+            )
+        test_v3_1_live_ffi_bc_and_mappo()
+        live_ffi_ok = True
+
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
-        f"v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok ffi_cdylib_present={has_lib}"
+        "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
+        f"v3_1_bc_mask=ok v3_1_gates=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

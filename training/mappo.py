@@ -32,6 +32,7 @@ from training.models import (
     CRITIC_TOKEN_DIM,
     ENEMY_TOKEN_DIM,
     GLOBAL_DIM,
+    HEAD_DIMS,
     MAX_ALLY_SLOTS,
     MAX_ENEMY_SLOTS,
     SELF_DIM,
@@ -189,11 +190,14 @@ def bc_train_on_buffer(
     num_minibatches: int = 4,
     chunk_len: int = 64,
     max_grad_norm: float = 0.5,
+    max_loss_guard: float = 1e4,
 ) -> Dict[str, float]:
     """Supervised Behavioral Cloning warm-start (weight initialization; optional frozen KL anchor).
 
-    Trains `actor` via truncated-BPTT `forward_sequence` with strict 4-head action masking and
-    alive-only cross-entropy so dead tanks never corrupt gradients.
+    Trains `actor` via truncated-BPTT `forward_sequence` with strict 4-head action masking,
+    alive-only AND per-head legal-target masking (preventing -1e9 masked-logit CE explosion when
+    an expert emits an action masked out by reload/cooldown), plus a mandatory fail-fast guard
+    if loss is non-finite or exceeds `max_loss_guard`.
     """
     t_total, num_envs, n_agents = actions_buf.shape[:3]
     if t_total <= 0 or epochs <= 0:
@@ -201,8 +205,13 @@ def bc_train_on_buffer(
             "bc_loss_init": 0.0,
             "bc_loss_final": 0.0,
             "bc_acc_move": 0.0,
+            "bc_acc_speed": 0.0,
             "bc_acc_target": 0.0,
             "bc_acc_fire": 0.0,
+            "bc_illegal_frac_move": 0.0,
+            "bc_illegal_frac_speed": 0.0,
+            "bc_illegal_frac_target": 0.0,
+            "bc_illegal_frac_fire": 0.0,
         }
 
     actor.train()
@@ -213,16 +222,15 @@ def bc_train_on_buffer(
 
     loss_init = 0.0
     loss_final = 0.0
-    acc_move = 0.0
-    acc_target = 0.0
-    acc_fire = 0.0
+    acc_heads = [0.0, 0.0, 0.0, 0.0]
+    illegal_fracs = [0.0, 0.0, 0.0, 0.0]
 
     for ep in range(epochs):
         np.random.shuffle(env_indices)
         ep_losses: List[float] = []
-        ep_m_ok = 0.0
-        ep_t_ok = 0.0
-        ep_f_ok = 0.0
+        ep_ok = [0.0, 0.0, 0.0, 0.0]
+        ep_legal = [0.0, 0.0, 0.0, 0.0]
+        ep_illegal = [0.0, 0.0, 0.0, 0.0]
         ep_alive = 0.0
 
         for start in range(0, num_envs, mb_envs):
@@ -286,44 +294,67 @@ def bc_train_on_buffer(
                     t_lg.reshape(t_c * b_agents, -1)[alive_idx],
                     f_lg.reshape(t_c * b_agents, -1)[alive_idx],
                 )
-                masked = TankActorNet.apply_action_masks(flat_logits, am[alive_idx])
+                am_alive = am[alive_idx]
+                masked = TankActorNet.apply_action_masks(flat_logits, am_alive)
                 targets = act_t[alive_idx]
+                head_masks = torch.split(am_alive, HEAD_DIMS, dim=-1)
 
-                loss = (
-                    F.cross_entropy(masked[0], targets[:, 0])
-                    + F.cross_entropy(masked[1], targets[:, 1])
-                    + F.cross_entropy(masked[2], targets[:, 2])
-                    + F.cross_entropy(masked[3], targets[:, 3])
-                )
+                loss: Optional[torch.Tensor] = None
+                n_alive_chunk = float(targets.shape[0])
+                ep_alive += n_alive_chunk
+
+                for hi in range(4):
+                    tgt_i = targets[:, hi]
+                    legal_i = head_masks[hi].gather(-1, tgt_i.unsqueeze(-1)).squeeze(-1) > 0.5
+                    n_leg = float(legal_i.sum().item())
+                    ep_legal[hi] += n_leg
+                    ep_illegal[hi] += n_alive_chunk - n_leg
+                    if n_leg > 0.0:
+                        head_loss = F.cross_entropy(masked[hi][legal_i], tgt_i[legal_i])
+                        loss = head_loss if loss is None else (loss + head_loss)
+                        with torch.no_grad():
+                            ep_ok[hi] += float(
+                                (masked[hi][legal_i].argmax(dim=-1) == tgt_i[legal_i]).sum().item()
+                            )
+
+                if loss is None:
+                    continue
+
+                loss_val = float(loss.item())
+                if not math.isfinite(loss_val) or (
+                    max_loss_guard > 0.0 and loss_val > max_loss_guard
+                ):
+                    raise RuntimeError(
+                        f"BC fail-fast guard triggered at epoch={ep}: loss={loss_val:.4f} "
+                        f"(limit={max_loss_guard:.1f}). Check action mask vs expert target alignment."
+                    )
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(actor.parameters(), max_grad_norm)
                 opt.step()
 
-                ep_losses.append(float(loss.item()))
-                with torch.no_grad():
-                    n_ok = float(targets.shape[0])
-                    ep_alive += n_ok
-                    ep_m_ok += float((masked[0].argmax(dim=-1) == targets[:, 0]).sum().item())
-                    ep_t_ok += float((masked[2].argmax(dim=-1) == targets[:, 2]).sum().item())
-                    ep_f_ok += float((masked[3].argmax(dim=-1) == targets[:, 3]).sum().item())
+                ep_losses.append(loss_val)
 
         mean_loss = float(np.mean(ep_losses)) if ep_losses else 0.0
         if ep == 0:
             loss_init = mean_loss
         loss_final = mean_loss
-        if ep_alive > 0.0:
-            acc_move = ep_m_ok / ep_alive
-            acc_target = ep_t_ok / ep_alive
-            acc_fire = ep_f_ok / ep_alive
+        for hi in range(4):
+            acc_heads[hi] = (ep_ok[hi] / ep_legal[hi]) if ep_legal[hi] > 0.0 else 0.0
+            illegal_fracs[hi] = (ep_illegal[hi] / ep_alive) if ep_alive > 0.0 else 0.0
 
     return {
         "bc_loss_init": loss_init,
         "bc_loss_final": loss_final,
-        "bc_acc_move": acc_move,
-        "bc_acc_target": acc_target,
-        "bc_acc_fire": acc_fire,
+        "bc_acc_move": acc_heads[0],
+        "bc_acc_speed": acc_heads[1],
+        "bc_acc_target": acc_heads[2],
+        "bc_acc_fire": acc_heads[3],
+        "bc_illegal_frac_move": illegal_fracs[0],
+        "bc_illegal_frac_speed": illegal_fracs[1],
+        "bc_illegal_frac_target": illegal_fracs[2],
+        "bc_illegal_frac_fire": illegal_fracs[3],
     }
 
 

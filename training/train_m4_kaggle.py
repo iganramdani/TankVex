@@ -17,11 +17,14 @@ Features:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import math
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -276,6 +279,103 @@ def collect_bc_demos(
     return obs_buf, actions_buf, dones_buf
 
 
+def write_run_manifest(
+    registry_dir: Path,
+    sim_commit: str,
+    cfg: MAPPOConfig,
+    args: argparse.Namespace,
+) -> Path:
+    """Persist full reproducible run manifest (params + code SHA-256 + seeds + sim_commit)."""
+    registry_dir.mkdir(parents=True, exist_ok=True)
+    tracked_files = (
+        "training/mappo.py",
+        "training/models.py",
+        "training/train_m4_kaggle.py",
+        "training/eval_gauntlet.py",
+        "training/registry.py",
+    )
+    code_sha256: Dict[str, str] = {}
+    for rel in tracked_files:
+        fp = REPO_ROOT / rel
+        if fp.is_file():
+            code_sha256[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    cli_args = {
+        k: (str(v) if isinstance(v, Path) else v)
+        for k, v in vars(args).items()
+    }
+    payload = {
+        "sim_commit": sim_commit,
+        "seed": int(cfg.seed),
+        "bc_seed": int(cfg.bc_seed),
+        "fail_fast_gates": bool(getattr(args, "fail_fast_gates", False)),
+        "bc_only": bool(getattr(args, "bc_only", False)),
+        "save_bc_ckpt": getattr(args, "save_bc_ckpt", None),
+        "load_bc_ckpt": getattr(args, "load_bc_ckpt", None),
+        "code_sha256": code_sha256,
+        "mappo_config": cfg.to_dict(),
+        "cli_args": cli_args,
+    }
+    out_path = registry_dir / "run_manifest.json"
+    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return out_path
+
+
+def check_post_bc_gate(bc_stats: Dict[str, float], max_loss: float = 1e4) -> Optional[str]:
+    """Stage 1 hard numerical guard after BC warm-start."""
+    li = float(bc_stats.get("bc_loss_init", 0.0))
+    lf = float(bc_stats.get("bc_loss_final", 0.0))
+    if not (math.isfinite(li) and math.isfinite(lf)):
+        return f"non_finite_bc_loss(init={li}, final={lf})"
+    if li > max_loss or lf > max_loss:
+        return f"bc_loss_exceeded_guard(init={li:.2f}, final={lf:.2f}, limit={max_loss:.1f})"
+    return None
+
+
+def check_u00000_gate(
+    audit: Dict[str, Any],
+    max_stuck: float = 0.15,
+    min_fire: float = 0.010,
+) -> Optional[str]:
+    """Stage 2 behavioral health gate at u00000 (pure BC baseline before MAPPO)."""
+    stk = float(audit.get("stuck_step_rate", 0.0))
+    fire = float(audit.get("fire_utilization_rate", 0.0))
+    reasons: List[str] = []
+    if stk > max_stuck:
+        reasons.append(f"stuck={stk:.4f}>{max_stuck:.2f}")
+    if fire < min_fire:
+        reasons.append(f"fire={fire:.4f}<{min_fire:.3f}")
+    return "; ".join(reasons) if reasons else None
+
+
+def check_midrun_pruner_gate(
+    audit: Dict[str, Any],
+    last_stats: Optional[Dict[str, float]],
+    min_fire: float = 0.002,
+    max_ammo0: int = 30,
+    min_ev: float = -0.5,
+) -> Optional[str]:
+    """Stage 3 mid-run pruner (e.g. u00050) to abort dead/collapsed arms early."""
+    fire = float(audit.get("fire_utilization_rate", 0.0))
+    ammo0 = int(audit.get("disabled_by_ammo_count", 0))
+    reasons: List[str] = []
+    if fire < min_fire:
+        reasons.append(f"fire={fire:.4f}<{min_fire:.4f}")
+    if ammo0 >= max_ammo0:
+        reasons.append(f"ammo0={ammo0}>={max_ammo0}")
+    if last_stats is not None:
+        ev = float(last_stats.get("explained_variance", 0.0))
+        if not math.isfinite(ev) or ev < min_ev:
+            reasons.append(f"ev={ev:.3f}<{min_ev:.2f}")
+    return "; ".join(reasons) if reasons else None
+
+
+def _print_trajectory_summary(trajectory_rows: List[str]) -> None:
+    print("=== M4_TRAJECTORY_SUMMARY ===", flush=True)
+    for row in trajectory_rows:
+        print(row, flush=True)
+    print("=== END_M4_TRAJECTORY_SUMMARY ===", flush=True)
+
+
 def run_and_register_gauntlet(
     update_step: int,
     trainer: MAPPOTrainer,
@@ -286,7 +386,7 @@ def run_and_register_gauntlet(
     args: argparse.Namespace,
     trajectory_rows: List[str],
     last_stats: Optional[Dict[str, float]] = None,
-) -> None:
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Path]:
     prev_champ: Optional[TankActorNet] = None
     champ_path = registry.latest_champion_weights()
     if champ_path is not None:
@@ -348,6 +448,7 @@ def run_and_register_gauntlet(
 
         onnx_out = manifest_path.parent / "tank_actor_b20_fp32.onnx"
         export_and_benchmark(onnx_out, batch_size=20, hidden_dim=cfg.hidden_dim)
+    return metrics, audit, gate, manifest_path
 
 
 def train_m4(args: argparse.Namespace) -> None:
@@ -398,6 +499,8 @@ def train_m4(args: argparse.Namespace) -> None:
 
     registry = CheckpointRegistry(Path(args.registry_dir))
     sim_commit = detect_sim_commit(REPO_ROOT)
+    manifest_run_path = write_run_manifest(Path(args.registry_dir), sim_commit, cfg, args)
+    print(f"M4_RUN_MANIFEST path={manifest_run_path} sim_commit={sim_commit} fail_fast={int(args.fail_fast_gates)}", flush=True)
 
     vec = TankVexVecEnv(num_envs=cfg.num_envs)
     buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
@@ -409,7 +512,33 @@ def train_m4(args: argparse.Namespace) -> None:
     last_stats: Optional[Dict[str, float]] = None
 
     try:
-        if cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None:
+        if args.load_bc_ckpt is not None and args.resume is None:
+            bc_path = Path(args.load_bc_ckpt)
+            if not bc_path.is_file():
+                raise FileNotFoundError(f"BC checkpoint not found: {bc_path}")
+            bc_payload = torch.load(str(bc_path), map_location=device, weights_only=False)
+            trainer.actor.load_state_dict(bc_payload["actor"])
+            if cfg.kl_bc_start > 0.0 or cfg.kl_bc_end > 0.0:
+                trainer.snapshot_bc_actor()
+            print(
+                f"M4_BC_LOADED path={bc_path} bc_seed={bc_payload.get('bc_seed')} "
+                f"kl_bc_anchor={int(trainer.bc_actor is not None)}",
+                flush=True,
+            )
+            if not args.skip_u00000_eval:
+                _, audit0, _, _ = run_and_register_gauntlet(
+                    0, trainer, cfg, device, registry, sim_commit, args, trajectory_rows, None
+                )
+                if args.fail_fast_gates:
+                    reason = check_u00000_gate(audit0)
+                    if reason is not None:
+                        print(f"M4_FAIL_FAST_ABORT stage=u00000 reason={reason}", flush=True)
+                        _print_trajectory_summary(trajectory_rows)
+                        sys.exit(2)
+            if args.bc_only:
+                _print_trajectory_summary(trajectory_rows)
+                return
+        elif cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None:
             t_bc = time.perf_counter()
             bc_obs, bc_acts, bc_dones = collect_bc_demos(vec, cfg, my_slots)
             bc_stats = bc_train_on_buffer(
@@ -422,6 +551,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 lr=cfg.bc_lr,
                 num_minibatches=cfg.num_minibatches,
                 max_grad_norm=cfg.max_grad_norm,
+                max_loss_guard=1e4,
             )
             if cfg.kl_bc_start > 0.0 or cfg.kl_bc_end > 0.0:
                 trainer.snapshot_bc_actor()
@@ -432,14 +562,45 @@ def train_m4(args: argparse.Namespace) -> None:
                 f"loss_init={bc_stats['bc_loss_init']:.4f} "
                 f"loss_final={bc_stats['bc_loss_final']:.4f} "
                 f"acc_move={bc_stats['bc_acc_move']:.3f} "
+                f"acc_speed={bc_stats['bc_acc_speed']:.3f} "
                 f"acc_target={bc_stats['bc_acc_target']:.3f} "
-                f"acc_fire={bc_stats['bc_acc_fire']:.3f} bc_wall_s={bc_wall_s:.2f}",
+                f"acc_fire={bc_stats['bc_acc_fire']:.3f} "
+                f"ill_m={bc_stats['bc_illegal_frac_move']:.3f} "
+                f"ill_s={bc_stats['bc_illegal_frac_speed']:.3f} "
+                f"ill_t={bc_stats['bc_illegal_frac_target']:.3f} "
+                f"ill_f={bc_stats['bc_illegal_frac_fire']:.3f} bc_wall_s={bc_wall_s:.2f}",
                 flush=True,
             )
-            # Mandatory pure-BC baseline eval at u00000 before MAPPO Update 1
-            run_and_register_gauntlet(
-                0, trainer, cfg, device, registry, sim_commit, args, trajectory_rows, None
-            )
+            post_bc_err = check_post_bc_gate(bc_stats, max_loss=1e4)
+            if post_bc_err is not None:
+                print(f"M4_FAIL_FAST_ABORT stage=post_bc reason={post_bc_err}", flush=True)
+                sys.exit(2)
+            if args.save_bc_ckpt is not None:
+                bc_out = Path(args.save_bc_ckpt)
+                bc_out.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        "actor": trainer.actor.state_dict(),
+                        "bc_stats": bc_stats,
+                        "bc_seed": cfg.bc_seed,
+                        "sim_commit": sim_commit,
+                    },
+                    str(bc_out),
+                )
+                print(f"M4_BC_SAVED path={bc_out}", flush=True)
+            if not args.skip_u00000_eval:
+                _, audit0, _, _ = run_and_register_gauntlet(
+                    0, trainer, cfg, device, registry, sim_commit, args, trajectory_rows, None
+                )
+                if args.fail_fast_gates:
+                    reason = check_u00000_gate(audit0)
+                    if reason is not None:
+                        print(f"M4_FAIL_FAST_ABORT stage=u00000 reason={reason}", flush=True)
+                        _print_trajectory_summary(trajectory_rows)
+                        sys.exit(2)
+            if args.bc_only:
+                _print_trajectory_summary(trajectory_rows)
+                return
 
         rng = np.random.default_rng(args.seed)
         env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
@@ -605,7 +766,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 torch.save(trainer.state_dict(), str(autosave_path))
 
             if upd % args.eval_every == 0 or upd == args.total_updates:
-                run_and_register_gauntlet(
+                _, audit_u, _, _ = run_and_register_gauntlet(
                     int(stats["update_step"]),
                     trainer,
                     cfg,
@@ -616,11 +777,18 @@ def train_m4(args: argparse.Namespace) -> None:
                     trajectory_rows,
                     last_stats,
                 )
+                if args.fail_fast_gates and upd < args.total_updates:
+                    prune_reason = check_midrun_pruner_gate(audit_u, last_stats)
+                    if prune_reason is not None:
+                        print(
+                            f"M4_FAIL_FAST_ABORT stage=u{int(stats['update_step']):05d} "
+                            f"reason={prune_reason}",
+                            flush=True,
+                        )
+                        _print_trajectory_summary(trajectory_rows)
+                        sys.exit(2)
 
-        print("=== M4_TRAJECTORY_SUMMARY ===", flush=True)
-        for row in trajectory_rows:
-            print(row, flush=True)
-        print("=== END_M4_TRAJECTORY_SUMMARY ===", flush=True)
+        _print_trajectory_summary(trajectory_rows)
     finally:
         vec.close()
 
@@ -661,6 +829,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--kl-bc-decay-end-update", type=int, default=120)
     p.add_argument("--critic-ortho-init", action="store_true")
     p.add_argument("--grad-accum-full-batch", action="store_true")
+    # v3.1 decoupled BC artifact + 3-stage fail-fast gates
+    p.add_argument("--bc-only", action="store_true")
+    p.add_argument("--save-bc-ckpt", type=str, default=None)
+    p.add_argument("--load-bc-ckpt", type=str, default=None)
+    p.add_argument("--skip-u00000-eval", action="store_true")
+    p.add_argument("--fail-fast-gates", action="store_true")
     return p.parse_args()
 
 

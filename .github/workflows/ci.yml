@@ -32,6 +32,10 @@ jobs:
         run: |
           python3 -c "import numpy" 2>/dev/null || python3 -m pip install --quiet numpy
           python3 training/test_m3_parity.py
+      - name: Run M4 Live-FFI BC + MAPPO Integration Gate
+        run: |
+          python3 -c "import torch" 2>/dev/null || python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
+          python3 training/test_m4_smoke.py --require-live-ffi
       - name: Run M1.1+M2 throughput benchmark (Pure + RuleBot + ObsBuild)
         run: cargo run --release --bin m1_bench -p tank_core
       - name: Run M2 Class-Balance Stress Matrix & Personality Gauntlet

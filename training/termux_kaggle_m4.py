@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Pure-Python stdlib Termux launcher & poller for TankVex M4 on Kaggle GPU T4 x2 (v3).
+"""Pure-Python stdlib Termux launcher & live-telemetry poller for TankVex M4 on Kaggle GPU T4 x2 (v3.1).
 
-Modes (all 4 Re-Gate v3 arms share seed=42, bc_seed=7001, dp=0.30, bc=15ep for pure 1-to-1 isolation):
-- smoke      : Fast benchmark re-smoke (mirrored BC + u00000 + MAPPO + Layer 0 telemetry + trajectory summary)
-- dual-slot1 : Parallel T4 x2 (arm_a_v3_ctrl Control + arm_b_v3_klbc Baker VPT KL-to-BC 0.05->0.0)
-- dual-slot2 : Parallel T4 x2 (arm_c_v3_critic Ortho+Unclipped VF + arm_d_v3_gradacc Pure full-batch grad_accum)
+Permanent rules:
+- ZERO auto-repush: pushes strictly ONCE and polls until completion.
+- Live Termux telemetry: streams new M4_* progress lines while Kaggle status is running.
+- Decoupled Stage A (BC + u00000 gate) -> Stage B (parallel T4 x2 MAPPO arms with --fail-fast-gates).
+
+Modes:
+- smoke      : ~2-min verification (real 512-step/10-ep BC + u00000 + 4 MAPPO updates + u0004 eval)
+- dual-slot1 : Stage A BC -> Parallel T4 x2 (arm_a_v3_ctrl Control + arm_b_v3_klbc Baker VPT KL-to-BC)
+- dual-slot2 : Stage A BC -> Parallel T4 x2 (arm_c_v3_critic Ortho+Unclipped VF + arm_d_v3_gradacc Full-Batch)
 - train      : Custom single-GPU run
 """
 
@@ -19,10 +24,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 KAGGLE_API = "https://www.kaggle.com/api/v1"
 REPO_URL = "https://github.com/iganramdani/TankVex.git"
+BC_SHARED_CKPT = "/kaggle/working/bc_init_u00000.pt"
+LIVE_PREFIXES = (
+    ">>>",
+    "=== STAGE",
+    "=== ARM",
+    "M4_RUN_MANIFEST",
+    "M4_BC_WARMSTART",
+    "M4_BC_SAVED",
+    "M4_BC_LOADED",
+    "M4_GAUNTLET",
+    "M4_UPDATE",
+    "M4_FAIL_FAST_ABORT",
+    "M4_TRAJ",
+    "M4_KAGGLE_TRAIN_WALL_S",
+    "TANKVEX_M4_KAGGLE_DONE",
+)
 
 
 def load_kaggle_auth() -> Tuple[str, str]:
@@ -55,23 +76,28 @@ def kaggle_req(
         raise RuntimeError(f"HTTP {exc.code} on {path}: {err_body}") from exc
 
 
-def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
+def _stage_and_arm_commands(args: argparse.Namespace) -> Tuple[Optional[Tuple[str, str]], List[Tuple[str, str]]]:
     if args.mode == "smoke":
-        return [
-            (
-                "smoke",
+        return (
+            None,
+            [
                 (
-                    "python3 training/train_m4_kaggle.py --device cuda:0 "
-                    "--num-envs 32 --rollout-steps 64 --gamma 0.997 "
-                    "--bc-steps 64 --bc-epochs 2 --draw-penalty 0.30 "
-                    "--actor-lr 0.0001 --critic-lr 0.0005 "
-                    "--entropy-start 0.01 --entropy-end 0.003 "
-                    "--warmup-updates 2 --total-updates 4 "
-                    "--eval-every 4 --eval-seeds 2 --eval-batch-size 16 "
-                    "--registry-dir /kaggle/working/m4_registry_smoke"
-                ),
-            )
-        ]
+                    "smoke",
+                    (
+                        "python3 training/train_m4_kaggle.py --device cuda:0 "
+                        "--seed 42 --bc-seed 7001 "
+                        "--num-envs 32 --rollout-steps 64 --gamma 0.997 "
+                        "--bc-steps 512 --bc-epochs 10 --draw-penalty 0.30 "
+                        "--actor-lr 0.0001 --critic-lr 0.0005 "
+                        "--entropy-start 0.01 --entropy-end 0.003 "
+                        "--warmup-updates 2 --total-updates 4 "
+                        "--eval-every 4 --eval-seeds 4 --eval-batch-size 16 "
+                        "--registry-dir /kaggle/working/m4_registry_smoke"
+                    ),
+                )
+            ],
+        )
+
     base_v3 = (
         f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
         f"--gamma {args.gamma} --bc-steps {args.bc_steps} --bc-epochs {args.bc_epochs} "
@@ -82,48 +108,72 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
         f"--eval-every {args.eval_every} --eval-seeds {args.eval_seeds} "
         "--eval-batch-size 16 --autosave-every 25"
     )
-    if args.mode == "dual-slot1":
-        return [
-            (
-                "arm_a_v3_ctrl",
-                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
-                f"{base_v3} --registry-dir /kaggle/working/m4_arm_a_v3_ctrl",
-            ),
-            (
-                "arm_b_v3_klbc",
-                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 42 --bc-seed 7001 "
-                f"--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 "
-                f"{base_v3} --registry-dir /kaggle/working/m4_arm_b_v3_klbc",
-            ),
-        ]
-    if args.mode == "dual-slot2":
-        return [
-            (
-                "arm_c_v3_critic",
-                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
-                f"--value-clip-eps 0.0 --critic-ortho-init "
-                f"{base_v3} --registry-dir /kaggle/working/m4_arm_c_v3_critic",
-            ),
-            (
-                "arm_d_v3_gradacc",
-                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 42 --bc-seed 7001 "
-                f"--grad-accum-full-batch "
-                f"{base_v3} --registry-dir /kaggle/working/m4_arm_d_v3_gradacc",
-            ),
-        ]
-    return [
+    ff_flag = " --fail-fast-gates" if not args.no_fail_fast_gates else ""
+    bc_stage = (
+        "bc_stage_u00000",
         (
-            "train",
-            (
-                f"python3 training/train_m4_kaggle.py --device cuda:0 "
-                f"{base_v3} --registry-dir /kaggle/working/m4_registry"
-            ),
+            f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
+            f"{base_v3} --bc-only --save-bc-ckpt {BC_SHARED_CKPT}{ff_flag} "
+            "--registry-dir /kaggle/working/m4_bc_stage"
+        ),
+    )
+
+    if args.mode == "dual-slot1":
+        return (
+            bc_stage,
+            [
+                (
+                    "arm_a_v3_ctrl",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
+                    f"--load-bc-ckpt {BC_SHARED_CKPT} --skip-u00000-eval{ff_flag} "
+                    f"{base_v3} --registry-dir /kaggle/working/m4_arm_a_v3_ctrl",
+                ),
+                (
+                    "arm_b_v3_klbc",
+                    f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 42 --bc-seed 7001 "
+                    f"--load-bc-ckpt {BC_SHARED_CKPT} --skip-u00000-eval{ff_flag} "
+                    f"--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 "
+                    f"{base_v3} --registry-dir /kaggle/working/m4_arm_b_v3_klbc",
+                ),
+            ],
         )
-    ]
+    if args.mode == "dual-slot2":
+        return (
+            bc_stage,
+            [
+                (
+                    "arm_c_v3_critic",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
+                    f"--load-bc-ckpt {BC_SHARED_CKPT} --skip-u00000-eval{ff_flag} "
+                    f"--value-clip-eps 0.0 --critic-ortho-init "
+                    f"{base_v3} --registry-dir /kaggle/working/m4_arm_c_v3_critic",
+                ),
+                (
+                    "arm_d_v3_gradacc",
+                    f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 42 --bc-seed 7001 "
+                    f"--load-bc-ckpt {BC_SHARED_CKPT} --skip-u00000-eval{ff_flag} "
+                    f"--grad-accum-full-batch "
+                    f"{base_v3} --registry-dir /kaggle/working/m4_arm_d_v3_gradacc",
+                ),
+            ],
+        )
+    return (
+        None,
+        [
+            (
+                "train",
+                (
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 "
+                    f"{base_v3}{ff_flag} --registry-dir /kaggle/working/m4_registry"
+                ),
+            )
+        ],
+    )
 
 
 def build_remote_script(args: argparse.Namespace) -> str:
-    arms = _arm_commands(args)
+    bc_stage, arms = _stage_and_arm_commands(args)
+    bc_stage_json = json.dumps(bc_stage)
     arms_json = json.dumps(arms)
     return f'''import json, os, pathlib, shutil, subprocess, sys, time
 
@@ -150,14 +200,31 @@ if shutil.which("cargo", path=env["PATH"]) is None:
 
 run("cargo build --release -p tank_ffi", cwd=str(repo_dir), env=env)
 run("python3 training/test_m3_parity.py", cwd=str(repo_dir), env=env)
-run("python3 training/test_m4_smoke.py", cwd=str(repo_dir), env=env)
+run("python3 training/test_m4_smoke.py --require-live-ffi", cwd=str(repo_dir), env=env)
 
+bc_stage = json.loads({bc_stage_json!r})
 arms = json.loads({arms_json!r})
 t_train = time.perf_counter()
 arm_logs = []
+
+if bc_stage is not None:
+    st_name, st_cmd = bc_stage
+    st_log = pathlib.Path(f"/kaggle/working/{{st_name}}.log")
+    print(f"\\n=== STAGE_A {{st_name}} ===", flush=True)
+    print(f">>> {{st_cmd}}", flush=True)
+    with open(st_log, "w", encoding="utf-8") as fh:
+        r = subprocess.run(st_cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
+    st_txt = st_log.read_text(encoding="utf-8", errors="replace")
+    print(st_txt[-2500:], flush=True)
+    arm_logs.append((st_name, st_log))
+    if r.returncode != 0:
+        print(f"M4_FAIL_FAST_ABORT stage=STAGE_A exit={{r.returncode}}", flush=True)
+        sys.exit(r.returncode)
+
 if len(arms) == 1:
     name, cmd = arms[0]
     log_p = pathlib.Path(f"/kaggle/working/{{name}}.log")
+    print(f"\\n>>> [SINGLE {{name}}] {{cmd}}", flush=True)
     with open(log_p, "w", encoding="utf-8") as fh:
         r = subprocess.run(cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
     txt = log_p.read_text(encoding="utf-8", errors="replace")
@@ -194,7 +261,7 @@ print("\\n=== ALL_ARMS_M4_TRAJECTORY_SUMMARY ===", flush=True)
 for name, log_p in arm_logs:
     print(f"--- ARM: {{name}} ---", flush=True)
     for line in log_p.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith(("M4_BC_WARMSTART", "M4_TRAJ")):
+        if line.startswith(("M4_BC_WARMSTART", "M4_BC_LOADED", "M4_TRAJ", "M4_FAIL_FAST_ABORT")):
             print(line, flush=True)
 
 print("\\n=== COMPACT_FINAL_MANIFESTS ===", flush=True)
@@ -263,8 +330,16 @@ def fetch_log(auth: Tuple[str, str], username: str, kernel_slug: str, include_st
     return str(raw_log)
 
 
+def extract_live_telemetry_lines(log_text: str) -> List[str]:
+    return [
+        ln.strip()
+        for ln in log_text.splitlines()
+        if ln.strip().startswith(LIVE_PREFIXES)
+    ]
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description="Push & poll TankVex M4 Kaggle GPU T4 x2 job from Termux")
+    p = argparse.ArgumentParser(description="Push & live-poll TankVex M4 Kaggle GPU T4 x2 job from Termux (v3.1)")
     p.add_argument("--mode", choices=["smoke", "dual-slot1", "dual-slot2", "train"], default="smoke")
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=256)
@@ -280,7 +355,7 @@ def main() -> None:
     p.add_argument("--total-updates", type=int, default=150)
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--eval-seeds", type=int, default=8)
-    p.add_argument("--ghost-timeout", type=int, default=10)
+    p.add_argument("--no-fail-fast-gates", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
 
@@ -304,25 +379,26 @@ def main() -> None:
     print(f"PUSHED {full_slug} v={res.get('versionNumber')} ref={res.get('ref')}", flush=True)
 
     time.sleep(5)
-    queued_since: float | None = None
-    repushes = 0
+    poll_count = 0
+    printed_telemetry = 0
     while True:
+        poll_count += 1
         q = urllib.parse.urlencode({"userName": auth[0], "kernelSlug": kernel_slug})
         st = kaggle_req("GET", f"/kernels/status?{q}", auth)
         status = str(st.get("status", "unknown")).lower()
         msg = st.get("failureMessage") or ""
         print(f"[{time.strftime('%H:%M:%S')}] status={status} {msg}".strip(), flush=True)
 
-        if status == "queued":
-            if queued_since is None:
-                queued_since = time.monotonic()
-            elif time.monotonic() - queued_since > args.ghost_timeout and repushes < 3:
-                repushes += 1
-                print(f"Ghost queue >{args.ghost_timeout}s -> auto-repush #{repushes}", flush=True)
-                push_kernel(auth, title, full_slug, script_code)
-                queued_since = time.monotonic()
-        else:
-            queued_since = None
+        if status == "running" and poll_count % 2 == 0:
+            try:
+                live_txt = fetch_log(auth, auth[0], kernel_slug, include_stderr=False)
+                lines = extract_live_telemetry_lines(live_txt)
+                if len(lines) > printed_telemetry:
+                    for ln in lines[printed_telemetry:]:
+                        print(f"  [LIVE] {ln}", flush=True)
+                    printed_telemetry = len(lines)
+            except Exception:
+                pass
 
         if status in {"complete", "error", "cancel_acknowledged"}:
             time.sleep(5)
