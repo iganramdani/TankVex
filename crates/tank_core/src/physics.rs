@@ -96,15 +96,15 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         let my_team = (state.team[i] & 1) as usize;
         let mut desired_aim = state.turret_brads[i];
         if act.target_slot < 10 {
-            if let Some(tid) = find_enemy_by_slot(state, state.team[i], act.target_slot) {
-                if state.enemy_known[my_team][tid] {
-                    let tx = state.enemy_last_x_mm[my_team][tid];
-                    let ty = state.enemy_last_y_mm[my_team][tid];
-                    desired_aim = atan2_brads(
-                        (ty - state.y_mm[i]) as i64,
-                        (tx - state.x_mm[i]) as i64,
-                    );
-                }
+            let tid_opt = find_enemy_by_slot(state, state.team[i], act.target_slot);
+            if let Some(tid) = tid_opt.filter(|&t| {
+                state.enemy_known[my_team][t]
+                    && state.enemy_last_alive[my_team][t]
+                    && !state.enemy_last_disabled[my_team][t]
+            }) {
+                let tx = state.enemy_last_x_mm[my_team][tid];
+                let ty = state.enemy_last_y_mm[my_team][tid];
+                desired_aim = atan2_brads((ty - state.y_mm[i]) as i64, (tx - state.x_mm[i]) as i64);
             }
         } else if act.target_slot == 10 {
             desired_aim = state.hull_brads[i];
@@ -130,7 +130,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                     state.reload_ticks[i] = spec.reload_ticks;
                     state.ammo[i] = state.ammo[i].saturating_sub(1);
                     state.fired_this_tick[i] = true;
-                state.last_fired_tick[i] = state.tick;
+                    state.last_fired_tick[i] = state.tick;
                     apply_firing_reveal(state, map, i);
                 }
             }
@@ -215,8 +215,18 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                 target_id: ti as u8,
                 value: res.hp_damage,
             });
+            let shooter_team = (p.team & 1) as usize;
+            let victim_team = (state.team[ti] & 1) as usize;
+            let other_team = 1 - victim_team;
             if state.hp[ti] <= 0 {
                 state.alive[ti] = false;
+                if state.enemy_visible[other_team][ti] || other_team == shooter_team {
+                    state.enemy_known[other_team][ti] = true;
+                    state.enemy_last_x_mm[other_team][ti] = state.x_mm[ti];
+                    state.enemy_last_y_mm[other_team][ti] = state.y_mm[ti];
+                    state.enemy_memory_age[other_team][ti] = 0;
+                    state.enemy_last_alive[other_team][ti] = false;
+                }
                 state.events.push(SimEvent {
                     kind: EventKind::TankDestroyed,
                     tick: state.tick,
@@ -227,6 +237,13 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             } else if state.track_disabled(ti) && state.gun_disabled(ti) {
                 state.disabled[ti] = true;
                 state.hp[ti] = 0;
+                if state.enemy_visible[other_team][ti] || other_team == shooter_team {
+                    state.enemy_known[other_team][ti] = true;
+                    state.enemy_last_x_mm[other_team][ti] = state.x_mm[ti];
+                    state.enemy_last_y_mm[other_team][ti] = state.y_mm[ti];
+                    state.enemy_memory_age[other_team][ti] = 0;
+                    state.enemy_last_disabled[other_team][ti] = true;
+                }
                 state.events.push(SimEvent {
                     kind: EventKind::ModuleDisabled,
                     tick: state.tick,
@@ -248,6 +265,10 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             if !has_in_flight {
                 state.disabled[i] = true;
                 state.hp[i] = 0;
+                let other_team = 1 - ((state.team[i] & 1) as usize);
+                if state.enemy_visible[other_team][i] {
+                    state.enemy_last_disabled[other_team][i] = true;
+                }
                 state.events.push(SimEvent {
                     kind: EventKind::ModuleDisabled,
                     tick: state.tick,
@@ -320,6 +341,8 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                 state.enemy_last_x_mm[team][e] = state.x_mm[e];
                 state.enemy_last_y_mm[team][e] = state.y_mm[e];
                 state.enemy_memory_age[team][e] = 0;
+                state.enemy_last_alive[team][e] = state.alive[e];
+                state.enemy_last_disabled[team][e] = state.disabled[e];
             } else {
                 state.enemy_visible[team][e] = false;
                 if state.enemy_known[team][e] {
@@ -352,7 +375,7 @@ fn find_enemy_by_slot(state: &WorldState, my_team: u8, slot: u8) -> Option<usize
     for i in 0..state.active_tanks {
         if state.team[i] != my_team {
             if seen == slot {
-                return if state.alive[i] { Some(i) } else { None };
+                return Some(i);
             }
             seen += 1;
         }
@@ -390,6 +413,8 @@ fn apply_firing_reveal(state: &mut WorldState, map: &MapGrid, shooter: usize) {
             state.enemy_last_x_mm[enemy_team][shooter] = state.x_mm[shooter];
             state.enemy_last_y_mm[enemy_team][shooter] = state.y_mm[shooter];
             state.enemy_memory_age[enemy_team][shooter] = 0;
+            state.enemy_last_alive[enemy_team][shooter] = state.alive[shooter];
+            state.enemy_last_disabled[enemy_team][shooter] = state.disabled[shooter];
             break;
         }
     }

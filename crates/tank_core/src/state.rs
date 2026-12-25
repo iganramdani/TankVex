@@ -42,6 +42,8 @@ pub struct WorldState {
     pub enemy_last_x_mm: [[i32; MAX_TANKS]; 2],
     pub enemy_last_y_mm: [[i32; MAX_TANKS]; 2],
     pub enemy_memory_age: [[u16; MAX_TANKS]; 2],
+    pub enemy_last_alive: [[bool; MAX_TANKS]; 2],
+    pub enemy_last_disabled: [[bool; MAX_TANKS]; 2],
     pub projectiles: [Projectile; MAX_PROJECTILES],
     pub events: EventRing,
     pub los: LosCache,
@@ -80,6 +82,8 @@ impl WorldState {
             enemy_last_x_mm: [[0; MAX_TANKS]; 2],
             enemy_last_y_mm: [[0; MAX_TANKS]; 2],
             enemy_memory_age: [[0; MAX_TANKS]; 2],
+            enemy_last_alive: [[true; MAX_TANKS]; 2],
+            enemy_last_disabled: [[false; MAX_TANKS]; 2],
             projectiles: [Projectile::default(); MAX_PROJECTILES],
             events: EventRing::default(),
             los: LosCache::default(),
@@ -120,6 +124,10 @@ impl WorldState {
         self.stuck_ticks[id] = 0;
         self.fired_this_tick[id] = false;
         self.last_fired_tick[id] = 0;
+        for t in 0..2 {
+            self.enemy_last_alive[t][id] = true;
+            self.enemy_last_disabled[t][id] = false;
+        }
         self.active_tanks += 1;
         id
     }
@@ -167,6 +175,8 @@ impl WorldState {
                 h.write_i32(self.enemy_last_x_mm[t][i]);
                 h.write_i32(self.enemy_last_y_mm[t][i]);
                 h.write_u16(self.enemy_memory_age[t][i]);
+                h.write_u8(self.enemy_last_alive[t][i] as u8);
+                h.write_u8(self.enemy_last_disabled[t][i] as u8);
             }
         }
         for p in &self.projectiles {
@@ -174,8 +184,8 @@ impl WorldState {
             if p.active {
                 h.write_i64(p.x_um);
                 h.write_i64(p.y_um);
-                h.write_i16(p.rem_x_um);
-                h.write_i16(p.rem_y_um);
+                h.write_i64(p.rem_x);
+                h.write_i64(p.rem_y);
                 h.write_u16(p.heading_brads);
                 h.write_u16(p.ticks_alive);
             }

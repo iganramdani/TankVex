@@ -64,7 +64,10 @@ pub fn decide_action(
         if (state.team[i] & 1) as usize == my_team {
             continue;
         }
-        if state.alive[i] && !state.disabled[i] && state.enemy_known[my_team][i] {
+        if state.enemy_known[my_team][i]
+            && state.enemy_last_alive[my_team][i]
+            && !state.enemy_last_disabled[my_team][i]
+        {
             let ex = state.enemy_last_x_mm[my_team][i];
             let ey = state.enemy_last_y_mm[my_team][i];
             let dist = distance_mm(mx, my, ex, ey);

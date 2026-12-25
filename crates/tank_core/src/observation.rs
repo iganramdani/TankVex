@@ -191,7 +191,8 @@ pub fn build_observation(
             enemies_total += 1;
             let known = state.enemy_known[my_team][i];
             let visible = state.enemy_visible[my_team][i];
-            if known && (!state.alive[i] || state.disabled[i]) {
+            if known && (!state.enemy_last_alive[my_team][i] || state.enemy_last_disabled[my_team][i])
+            {
                 known_elim_enemies += 1;
             }
             if enemy_slot >= MAX_ENEMY_SLOTS {
@@ -238,8 +239,16 @@ pub fn build_observation(
                 } else {
                     0.0
                 };
-                tok[10] = if state.alive[i] { 1.0 } else { 0.0 };
-                tok[11] = if state.disabled[i] { 1.0 } else { 0.0 };
+                tok[10] = if state.enemy_last_alive[my_team][i] {
+                    1.0
+                } else {
+                    0.0
+                };
+                tok[11] = if state.enemy_last_disabled[my_team][i] {
+                    1.0
+                } else {
+                    0.0
+                };
                 // Threat heuristic feature (inside token; never used to re-sort slots)
                 tok[12] = (1.0 - dist).clamp(0.0, 1.0);
                 let ci = state.class[i] as usize;

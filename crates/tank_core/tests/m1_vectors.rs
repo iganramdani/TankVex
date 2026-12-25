@@ -231,6 +231,21 @@ fn test_m1_1_observation_zero_leak_and_stale_memory() {
     assert_eq!(obs.enemy_tokens[0][3], 0.0, "visible_now must be 0.0 for stale memory");
     assert!(obs.enemy_tokens[0][4] > 0.0, "memory_age must be > 0 for stale memory");
     assert_eq!(obs.enemy_tokens[0][5], 0.0, "Stale memory must not leak live enemy HP");
+
+    // P1 regression: enemy dies/disables out of LOS -> stale memory must NOT leak live alive/disabled
+    s.alive[1] = false;
+    s.disabled[1] = true;
+    build_observation(&s, &map, 0, 1.0, 0.0, &mut obs);
+    assert_eq!(obs.enemy_tokens[0][10], 1.0, "Stale enemy must still read last-known alive=1.0");
+    assert_eq!(obs.enemy_tokens[0][11], 0.0, "Stale enemy must still read last-known disabled=0.0");
+    assert_eq!(obs.global_vec[2], 0.0, "Out-of-LOS kill must not leak into known_elim_enemies");
+    let bot_act = tank_core::rule_bot::decide_action(
+        &s,
+        &map,
+        0,
+        tank_core::rule_bot::RuleBotPersonality::Brawler,
+    );
+    assert_eq!(bot_act.target_slot, 0, "RuleBot must not read live alive/disabled on stale enemy");
 }
 
 #[test]

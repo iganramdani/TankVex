@@ -13,10 +13,11 @@ use tank_core::state::WorldState;
 fn detect_cpu_model() -> String {
     if let Ok(text) = fs::read_to_string("/proc/cpuinfo") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("model name") {
-                if let Some((_, val)) = rest.split_once(':') {
-                    return val.trim().replace(',', ";");
-                }
+            if let Some((_, val)) = line
+                .strip_prefix("model name")
+                .and_then(|rest| rest.split_once(':'))
+            {
+                return val.trim().replace(',', ";");
             }
         }
     }
@@ -26,12 +27,12 @@ fn detect_cpu_model() -> String {
 fn detect_ram_gb() -> u64 {
     if let Ok(text) = fs::read_to_string("/proc/meminfo") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(kb_str) = rest.split_whitespace().next() {
-                    if let Ok(kb) = kb_str.parse::<u64>() {
-                        return kb / (1024 * 1024);
-                    }
-                }
+            if let Some(kb) = line
+                .strip_prefix("MemTotal:")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|kb_str| kb_str.parse::<u64>().ok())
+            {
+                return kb / (1024 * 1024);
             }
         }
     }
