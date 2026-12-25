@@ -1068,6 +1068,86 @@ def test_v3_5_dual_slot3_kl_schedule_ablation() -> None:
     assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 
+def test_v3_6_active_stuck_penalty_and_dual_slot4() -> None:
+    import ast
+    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
+    from training.train_m4_kaggle import compute_active_stuck_penalty
+
+    # 1) Unit test compute_active_stuck_penalty:
+    # Env 0: 2 alive agents, 1 active-stuck (sv16=1, move_dir=2) + 1 stopped (sv16=1, move_dir=8) -> frac = 0.5
+    # Env 1: 1 alive active-stuck + 1 dead active-stuck (sv11=0) -> frac = 1.0 / 1 = 1.0 (not 2/10)
+    sv = np.zeros((2, 2, 23), dtype=np.float32)
+    sv[:, :, 11] = 1.0  # alive
+    sv[1, 1, 11] = 0.0  # dead
+    sv[:, :, 16] = 1.0  # stuck
+    move_dirs = np.array([[2, 8], [3, 3]], dtype=np.int64)
+    ep_acc = np.zeros(2, dtype=np.float32)
+
+    r_stk, cap_hit = compute_active_stuck_penalty(sv, move_dirs, ep_acc, weight=0.0002, cap=0.0003)
+    assert np.isclose(r_stk[0], -0.0001, atol=1e-7), r_stk
+    assert np.isclose(r_stk[1], -0.0002, atol=1e-7), r_stk
+    assert not cap_hit[0] and not cap_hit[1]
+
+    # Step 2: Env 1 hits cap 0.0003 (only 0.0001 remaining)
+    r_stk2, cap_hit2 = compute_active_stuck_penalty(sv, move_dirs, ep_acc, weight=0.0002, cap=0.0003)
+    assert np.isclose(r_stk2[0], -0.0001, atol=1e-7), r_stk2
+    assert np.isclose(r_stk2[1], -0.0001, atol=1e-7), r_stk2
+    assert not cap_hit2[0] and cap_hit2[1]
+
+    # Step 3: Env 1 is capped -> 0.0 penalty
+    r_stk3, cap_hit3 = compute_active_stuck_penalty(sv, move_dirs, ep_acc, weight=0.0002, cap=0.0003)
+    assert np.isclose(r_stk3[1], 0.0, atol=1e-9), r_stk3
+    assert cap_hit3[1]
+
+    # Reset ep_acc[1] on done -> penalty resumes
+    ep_acc[1] = 0.0
+    r_stk4, cap_hit4 = compute_active_stuck_penalty(sv, move_dirs, ep_acc, weight=0.0002, cap=0.0003)
+    assert np.isclose(r_stk4[1], -0.0002, atol=1e-7), r_stk4
+    assert not cap_hit4[1]
+
+    # Zero weight -> zero penalty
+    r_zero, cap_zero = compute_active_stuck_penalty(sv, move_dirs, np.zeros(2, dtype=np.float32), weight=0.0, cap=0.05)
+    assert np.all(r_zero == 0.0) and not np.any(cap_zero)
+
+    # 2) Verify dual-slot4 launcher waves & exact S1/S2 flags
+    ns = argparse.Namespace(
+        mode="dual-slot4",
+        num_envs=32,
+        rollout_steps=256,
+        gamma=0.997,
+        bc_steps=512,
+        bc_epochs=10,
+        draw_penalty=0.30,
+        actor_lr=1e-4,
+        critic_lr=5e-4,
+        entropy_start=0.01,
+        entropy_end=0.003,
+        warmup_updates=15,
+        total_updates=150,
+        eval_every=50,
+        eval_seeds=8,
+        no_fail_fast_gates=False,
+        dry_run=True,
+    )
+    waves = _execution_waves(ns)
+    assert len(waves) == 2
+    assert [n for n, _ in waves[0]] == ["bc_stage_u00000"]
+    assert [n for n, _ in waves[1]] == ["arm_s1_gentle", "arm_s2_moderate"]
+    flat = dict(arm for w in waves for arm in w)
+    for name, cmd in flat.items():
+        assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{name} missing locked 512x10"
+        assert "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{name} missing BC Brawler lock"
+        assert "--eval-every 25 " in cmd, f"{name} missing --eval-every 25"
+    for arm_name in ("arm_s1_gentle", "arm_s2_moderate"):
+        assert "--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 " in flat[arm_name]
+    assert "--stuck-penalty-weight 0.0002 --stuck-penalty-cap 0.05 " in flat["arm_s1_gentle"]
+    assert "--stuck-penalty-weight 0.0005 --stuck-penalty-cap 0.15 " in flat["arm_s2_moderate"]
+
+    remote_code = build_remote_script(ns)
+    ast.parse(remote_code)
+    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1089,6 +1169,7 @@ def main() -> None:
     test_v3_4_mappo_alignment_and_bc_brawler_lock()
     test_v3_4_1_bc_recipe_lock_and_ff_manifest()
     test_v3_5_dual_slot3_kl_schedule_ablation()
+    test_v3_6_active_stuck_penalty_and_dual_slot4()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1104,7 +1185,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

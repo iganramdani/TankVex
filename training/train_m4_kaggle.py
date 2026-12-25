@@ -408,6 +408,34 @@ def reset_mappo_rollout_envs(
     return {k: np.stack([o[k] for o in init_obs_list], axis=0) for k in init_obs_list[0]}
 
 
+def compute_active_stuck_penalty(
+    next_self_vec: np.ndarray,
+    move_dirs: np.ndarray,
+    ep_acc: np.ndarray,
+    weight: float,
+    cap: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-env active-stuck penalty averaged over alive controlled agents, with per-episode cap."""
+    e_n = next_self_vec.shape[0]
+    if weight <= 0.0:
+        return np.zeros(e_n, dtype=np.float32), np.zeros(e_n, dtype=np.bool_)
+    alive = (next_self_vec[:, :, 11] > 0.5) & (next_self_vec[:, :, 12] < 0.5)
+    active_stuck = alive & (next_self_vec[:, :, 16] > 0.5) & (move_dirs < 8)
+    alive_cnt = np.maximum(alive.sum(axis=1), 1)
+    stuck_frac = active_stuck.sum(axis=1).astype(np.float32) / alive_cnt.astype(np.float32)
+    raw_pen = (weight * stuck_frac).astype(np.float32)
+    if cap > 0.0:
+        rem = np.maximum(0.0, cap - ep_acc)
+        applied = np.minimum(raw_pen, rem).astype(np.float32)
+        ep_acc += applied
+        cap_hit = ep_acc >= (cap - 1e-7)
+    else:
+        applied = raw_pen
+        ep_acc += applied
+        cap_hit = np.zeros(e_n, dtype=np.bool_)
+    return (-applied).astype(np.float32), cap_hit
+
+
 def check_midrun_pruner_gate(
     audit: Dict[str, Any],
     last_stats: Optional[Dict[str, float]],
@@ -728,10 +756,15 @@ def train_m4(args: argparse.Namespace) -> None:
         )
 
         t_start = time.perf_counter()
+        ep_stuck_pen_acc = np.zeros(cfg.num_envs, dtype=np.float32)
         for upd in range(1, args.total_updates + 1):
             buf.reset()
             trainer.actor.eval()
             trainer.critic.eval()
+            r_stuck_sum = 0.0
+            r_stuck_count = 0
+            ep_done_count = 0
+            ep_cap_hit_count = 0
 
             for _ in range(cfg.rollout_steps):
                 s_vec, ter, a_tok, a_msk, e_tok, e_msk, g_vec, act_msk = slice_team_obs(
@@ -793,6 +826,18 @@ def train_m4(args: argparse.Namespace) -> None:
                         if dones[ei] and infos[ei]["done"] == 2 and infos[ei]["winner"] == 2:
                             r_win_train[ei] -= cfg.draw_penalty
 
+                # v3.6: Training-only active-stuck penalty (Python-only, averaged over alive controlled agents, capped per episode)
+                next_s_vec = slice_team_obs(next_obs, my_slots)[0]
+                r_stuck, cap_hit = compute_active_stuck_penalty(
+                    next_self_vec=next_s_vec,
+                    move_dirs=act_np[:, :, 0],
+                    ep_acc=ep_stuck_pen_acc,
+                    weight=args.stuck_penalty_weight,
+                    cap=args.stuck_penalty_cap,
+                )
+                r_stuck_sum += float(np.sum(r_stuck))
+                r_stuck_count += int(r_stuck.size)
+
                 buf.add(
                     self_vec=s_vec,
                     terrain=ter,
@@ -814,10 +859,16 @@ def train_m4(args: argparse.Namespace) -> None:
                     values=val_np,
                     dones=dones.astype(np.float32),
                 )
+                if args.stuck_penalty_weight > 0.0:
+                    buf.rewards[buf.ptr - 1] += r_stuck
 
                 # Auto-reset finished envs with heterogeneous 2v2 rotation
                 for ei in range(cfg.num_envs):
                     if dones[ei]:
+                        ep_done_count += 1
+                        if cap_hit[ei]:
+                            ep_cap_hit_count += 1
+                        ep_stuck_pen_acc[ei] = 0.0
                         h_state[ei].zero_()
                         env_personalities[ei] = int(rng.integers(1, 5))
                         comp_mode = HET_2V2_COMPS[int(rng.integers(0, len(HET_2V2_COMPS)))][0]
@@ -857,6 +908,8 @@ def train_m4(args: argparse.Namespace) -> None:
             elapsed = time.perf_counter() - t_start
             total_env_steps = upd * cfg.num_envs * cfg.rollout_steps
             env_steps_per_s = total_env_steps / max(elapsed, 1e-6)
+            r_stk_mean = r_stuck_sum / max(1, r_stuck_count)
+            stk_cap_rate = ep_cap_hit_count / max(1, ep_done_count)
             print(
                 f"M4_UPDATE step={int(stats['update_step'])} frozen={int(stats['actor_frozen'])} "
                 f"pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
@@ -866,6 +919,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 f"klbc={stats['kl_bc']:.4f}({stats['kl_bc_coef']:.3f}) "
                 f"ent={stats['entropy']:.3f} r_win={stats['r_win_mean']:.4f} "
                 f"r_hp={stats['r_hp_mean']:.4f} r_ff={stats['r_ff_mean']:.4f} "
+                f"r_stk={r_stk_mean:.5f} stk_cap={stk_cap_rate:.3f} "
                 f"env_steps_s={env_steps_per_s:.1f} elapsed_s={elapsed:.1f}",
                 flush=True,
             )
@@ -954,6 +1008,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--bc-phase-id", type=float, default=2.0)
     p.add_argument("--bc-ff-weight", type=float, default=1.0)
     p.add_argument("--eval-rulebot-expert", type=str, default=None)
+    # v3.6 Python-only active-stuck penalty (averaged over alive controlled agents, capped per episode)
+    p.add_argument("--stuck-penalty-weight", type=float, default=0.0)
+    p.add_argument("--stuck-penalty-cap", type=float, default=0.0)
     return p.parse_args()
 
 
