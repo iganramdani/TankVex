@@ -1,0 +1,12 @@
+[package]
+name = "tank_ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "tank_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tank_core = { path = "../tank_core" }

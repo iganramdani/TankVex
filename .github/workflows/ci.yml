@@ -1,4 +1,4 @@
-name: TankVex M1+M2 CI
+name: TankVex M1+M2+M3 CI
 
 on:
   push:
@@ -24,6 +24,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo test (release)
         run: cargo test --workspace --release
+      - name: Build tank_ffi cdylib (release)
+        run: cargo build --release -p tank_ffi
+      - name: Run M3 Python FFI parity, fog-isolation & throughput gate
+        run: |
+          python3 -c "import numpy" 2>/dev/null || python3 -m pip install --quiet numpy
+          python3 training/test_m3_parity.py
       - name: Run M1.1+M2 throughput benchmark (Pure + RuleBot + ObsBuild)
         run: cargo run --release --bin m1_bench -p tank_core
       - name: Run M2 Class-Balance Stress Matrix & Personality Gauntlet
@@ -38,5 +44,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Cargo test (release, ARM64)
         run: cargo test --workspace --release
+      - name: Build tank_ffi cdylib & run M3 Python FFI parity (ARM64)
+        run: |
+          cargo build --release -p tank_ffi
+          python3 -c "import numpy" 2>/dev/null || python3 -m pip install --quiet numpy
+          python3 training/test_m3_parity.py
       - name: Run M1.1+M2 throughput & hash check (ARM64)
         run: cargo run --release --bin m1_bench -p tank_core
