@@ -90,6 +90,28 @@ class TankActorNet(nn.Module):
         self.head_target = nn.Linear(hidden_dim, HEAD_DIMS[2])
         self.head_fire = nn.Linear(hidden_dim, HEAD_DIMS[3])
 
+    def encode_obs(
+        self,
+        self_vec: torch.Tensor,
+        terrain: torch.Tensor,
+        ally_tokens: torch.Tensor,
+        ally_mask: torch.Tensor,
+        enemy_tokens: torch.Tensor,
+        enemy_mask: torch.Tensor,
+        global_vec: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encodes [N, ...] local fog-safe observations into fused GRU input and alive mask."""
+        # Class one-hot is at self_vec[:, 19:23]; alive flag is at self_vec[:, 11:12]
+        cls_emb = self.class_proj(self_vec[:, 19:23])
+        alive_mask = self_vec[:, 11:12]
+
+        s_feat = self.self_enc(torch.cat([self_vec, terrain, global_vec, cls_emb], dim=-1))
+        a_feat = masked_mean_max_pool(self.ally_enc(ally_tokens), ally_mask)
+        e_feat = masked_mean_max_pool(self.enemy_enc(enemy_tokens), enemy_mask)
+
+        x = self.fuse(torch.cat([s_feat, a_feat, e_feat], dim=-1))
+        return x, alive_mask
+
     def forward(
         self,
         self_vec: torch.Tensor,
@@ -101,15 +123,9 @@ class TankActorNet(nn.Module):
         global_vec: torch.Tensor,
         h_in: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Class one-hot is at self_vec[:, 19:23]; alive flag is at self_vec[:, 11:12]
-        cls_emb = self.class_proj(self_vec[:, 19:23])
-        alive_mask = self_vec[:, 11:12]
-
-        s_feat = self.self_enc(torch.cat([self_vec, terrain, global_vec, cls_emb], dim=-1))
-        a_feat = masked_mean_max_pool(self.ally_enc(ally_tokens), ally_mask)
-        e_feat = masked_mean_max_pool(self.enemy_enc(enemy_tokens), enemy_mask)
-
-        x = self.fuse(torch.cat([s_feat, a_feat, e_feat], dim=-1))
+        x, alive_mask = self.encode_obs(
+            self_vec, terrain, ally_tokens, ally_mask, enemy_tokens, enemy_mask, global_vec
+        )
         h_next = self.gru(x, h_in)
         # Death mask: zero recurrent state for eliminated tanks so dead slots carry zero noise
         h_out = h_next * alive_mask
@@ -119,6 +135,56 @@ class TankActorNet(nn.Module):
         target_logits = self.head_target(h_out)
         fire_logits = self.head_fire(h_out)
         return move_logits, speed_logits, target_logits, fire_logits, h_out
+
+    def forward_sequence(
+        self,
+        self_vec: torch.Tensor,
+        terrain: torch.Tensor,
+        ally_tokens: torch.Tensor,
+        ally_mask: torch.Tensor,
+        enemy_tokens: torch.Tensor,
+        enemy_mask: torch.Tensor,
+        global_vec: torch.Tensor,
+        h0: torch.Tensor,
+        dones: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized [T, B, ...] sequence forward: pre-encodes [T*B] once before GRUCell loop.
+
+        Numerically equivalent to calling `forward(...)` step-by-step with done resets, while
+        avoiding T separate CUDA launches for entity encoders and output heads.
+        """
+        t_len, batch_size = self_vec.shape[0], self_vec.shape[1]
+        tb = t_len * batch_size
+
+        x_flat, alive_flat = self.encode_obs(
+            self_vec.reshape(tb, SELF_DIM),
+            terrain.reshape(tb, TERRAIN_DIM),
+            ally_tokens.reshape(tb, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM),
+            ally_mask.reshape(tb, MAX_ALLY_SLOTS),
+            enemy_tokens.reshape(tb, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM),
+            enemy_mask.reshape(tb, MAX_ENEMY_SLOTS),
+            global_vec.reshape(tb, GLOBAL_DIM),
+        )
+        x_seq = x_flat.reshape(t_len, batch_size, self.hidden_dim)
+        alive_seq = alive_flat.reshape(t_len, batch_size, 1)
+
+        h = h0
+        h_steps = []
+        for t in range(t_len):
+            if t > 0:
+                keep = (1.0 - dones[t - 1]).unsqueeze(-1)
+                h = h * keep
+            h = self.gru(x_seq[t], h) * alive_seq[t]
+            h_steps.append(h)
+
+        h_seq = torch.stack(h_steps, dim=0)  # [T, B, H]
+        h_flat = h_seq.reshape(tb, self.hidden_dim)
+
+        move_logits = self.head_move(h_flat).reshape(t_len, batch_size, HEAD_DIMS[0])
+        speed_logits = self.head_speed(h_flat).reshape(t_len, batch_size, HEAD_DIMS[1])
+        target_logits = self.head_target(h_flat).reshape(t_len, batch_size, HEAD_DIMS[2])
+        fire_logits = self.head_fire(h_flat).reshape(t_len, batch_size, HEAD_DIMS[3])
+        return move_logits, speed_logits, target_logits, fire_logits, h
 
     @staticmethod
     def apply_action_masks(

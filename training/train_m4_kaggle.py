@@ -3,15 +3,16 @@
 Features:
 - Fail-fast C ABI shared library check (builds `tank_ffi` if cargo is present; no silent fallback)
 - Heterogeneous 2v2 curriculum against 4 RuleBot personalities with mirrored sides
-- Decomposed reward logging (`r_win`, `r_hp`, `r_ff`, `r_total`)
+- Decomposed reward logging (`r_win`, `r_hp`, `r_ff`, `r_total`) + `env_steps_s` & `gauntlet_s`
+- Dual-Arm hyperparam CLI knobs (`--actor-lr`, `--critic-lr`, `--entropy-start`, `--entropy-end`,
+  `--ff-weight`, `--eval-batch-size`, `--autosave-every`)
 - Resume from immutable checkpoint (`--resume`)
-- Periodic 4-personality mini-gauntlet eval, immutable registry write, & ONNX actor export
+- Periodic vectorized 4-personality mini-gauntlet eval, immutable registry write, & lazy ONNX export
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import subprocess
 import sys
 import time
@@ -88,7 +89,12 @@ def train_m4(args: argparse.Namespace) -> None:
         n_per_team=args.n_per_team,
         ppo_epochs=args.ppo_epochs,
         num_minibatches=args.num_minibatches,
+        actor_lr=args.actor_lr,
+        critic_lr=args.critic_lr,
+        entropy_start=args.entropy_start,
+        entropy_end=args.entropy_end,
         critic_warmup_updates=args.warmup_updates,
+        ff_weight=args.ff_weight,
         seed=args.seed,
     )
 
@@ -102,7 +108,7 @@ def train_m4(args: argparse.Namespace) -> None:
             raise FileNotFoundError(f"Resume checkpoint not found: {ckpt_path}")
         ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
         trainer.load_state_dict(ckpt)
-        print(f"[m4] Resumed from {ckpt_path} at update_step={trainer.update_step}")
+        print(f"[m4] Resumed from {ckpt_path} at update_step={trainer.update_step}", flush=True)
 
     registry = CheckpointRegistry(Path(args.registry_dir))
     sim_commit = detect_sim_commit(REPO_ROOT)
@@ -119,7 +125,7 @@ def train_m4(args: argparse.Namespace) -> None:
         comp_mode=HET_2V2_COMPS[0][0],
         n_per_team=cfg.n_per_team,
         phase_id=1.0,
-        ff_weight=0.5,
+        ff_weight=cfg.ff_weight,
         opponent="rule_bot_4p_mix",
     )
     h_state = torch.zeros(
@@ -151,33 +157,24 @@ def train_m4(args: argparse.Namespace) -> None:
                 h_in_np = h_state.detach().cpu().numpy()
 
                 with torch.no_grad():
+                    b_agents = cfg.num_envs * cfg.n_per_team
                     flat_obs = {
-                        "self_vec": torch.as_tensor(s_vec, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, -1
-                        ),
-                        "terrain": torch.as_tensor(ter, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, -1
-                        ),
+                        "self_vec": torch.as_tensor(s_vec, device=device).reshape(b_agents, -1),
+                        "terrain": torch.as_tensor(ter, device=device).reshape(b_agents, -1),
                         "ally_tokens": torch.as_tensor(a_tok, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, a_tok.shape[2], a_tok.shape[3]
+                            b_agents, a_tok.shape[2], a_tok.shape[3]
                         ),
-                        "ally_mask": torch.as_tensor(a_msk, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, -1
-                        ),
+                        "ally_mask": torch.as_tensor(a_msk, device=device).reshape(b_agents, -1),
                         "enemy_tokens": torch.as_tensor(e_tok, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, e_tok.shape[2], e_tok.shape[3]
+                            b_agents, e_tok.shape[2], e_tok.shape[3]
                         ),
-                        "enemy_mask": torch.as_tensor(e_msk, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, -1
-                        ),
-                        "global_vec": torch.as_tensor(g_vec, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, -1
-                        ),
+                        "enemy_mask": torch.as_tensor(e_msk, device=device).reshape(b_agents, -1),
+                        "global_vec": torch.as_tensor(g_vec, device=device).reshape(b_agents, -1),
                         "action_masks": torch.as_tensor(act_msk, device=device).reshape(
-                            cfg.num_envs * cfg.n_per_team, -1
+                            b_agents, -1
                         ),
                     }
-                    h_flat = h_state.reshape(cfg.num_envs * cfg.n_per_team, cfg.hidden_dim)
+                    h_flat = h_state.reshape(b_agents, cfg.hidden_dim)
                     act_t, logp_t, _, h_next = sample_masked_actions(
                         trainer.actor, flat_obs, h_flat, deterministic=False
                     )
@@ -237,7 +234,7 @@ def train_m4(args: argparse.Namespace) -> None:
                             comp_mode=comp_mode,
                             n_per_team=cfg.n_per_team,
                             phase_id=1.0,
-                            ff_weight=0.5,
+                            ff_weight=cfg.ff_weight,
                             opponent=f"rule_bot_{env_personalities[ei]}",
                         )
                         for k in next_obs:
@@ -272,6 +269,11 @@ def train_m4(args: argparse.Namespace) -> None:
                 flush=True,
             )
 
+            if args.autosave_every > 0 and upd % args.autosave_every == 0:
+                autosave_path = Path(args.registry_dir) / "latest_autosave.pt"
+                autosave_path.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(trainer.state_dict(), str(autosave_path))
+
             if upd % args.eval_every == 0 or upd == args.total_updates:
                 prev_champ: Optional[TankActorNet] = None
                 champ_path = registry.latest_champion_weights()
@@ -280,13 +282,16 @@ def train_m4(args: argparse.Namespace) -> None:
                     c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
                     prev_champ.load_state_dict(c_state["actor"])
 
+                t_g = time.perf_counter()
                 metrics, audit, replays = evaluate_gauntlet(
                     actor=trainer.actor,
                     device=device,
                     seeds=tuple(range(1001, 1001 + args.eval_seeds)),
                     n_per_team=cfg.n_per_team,
                     opponent_actor=prev_champ,
+                    batch_size=args.eval_batch_size,
                 )
+                gauntlet_s = time.perf_counter() - t_g
                 gate = evaluate_promotion_gate(
                     metrics,
                     prev_champion_wr=metrics["vs_prev_champion_win_rate"],
@@ -309,7 +314,9 @@ def train_m4(args: argparse.Namespace) -> None:
                 print(
                     f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
                     f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
-                    f"promoted={gate['promoted']} manifest={manifest_path}"
+                    f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
+                    f"manifest={manifest_path}",
+                    flush=True,
                 )
                 if gate["promoted"] and args.export_onnx_on_promote:
                     from training.export_onnx import export_and_benchmark
@@ -323,15 +330,22 @@ def train_m4(args: argparse.Namespace) -> None:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="TankVex M4 CTDE MAPPO Kaggle T4 Runner")
     p.add_argument("--device", type=str, default="auto")
-    p.add_argument("--num-envs", type=int, default=16)
+    p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=128)
     p.add_argument("--n-per-team", type=int, default=2)
     p.add_argument("--ppo-epochs", type=int, default=6)
     p.add_argument("--num-minibatches", type=int, default=4)
+    p.add_argument("--actor-lr", type=float, default=3e-4)
+    p.add_argument("--critic-lr", type=float, default=5e-4)
+    p.add_argument("--entropy-start", type=float, default=0.03)
+    p.add_argument("--entropy-end", type=float, default=0.005)
+    p.add_argument("--ff-weight", type=float, default=0.5)
     p.add_argument("--warmup-updates", type=int, default=5)
     p.add_argument("--total-updates", type=int, default=200)
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-seeds", type=int, default=4)
+    p.add_argument("--eval-batch-size", type=int, default=16)
+    p.add_argument("--autosave-every", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--registry-dir", type=str, default="checkpoints/m4_registry")
     p.add_argument("--resume", type=str, default=None)

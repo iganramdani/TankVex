@@ -1,10 +1,11 @@
 """TankVex M4 Smoke & Contract Verification Tests.
 
 Tests:
-1. CTDE MAPPO GAE + PPO update (actor-frozen critic warmup vs unfrozen actor update, finite loss).
-2. Wilson 95% CI & M4 anti-collapse promotion gate logic.
-3. Immutable CheckpointRegistry (rejects overwrite of existing checkpoint ID).
-4. Optional live FFI rollout + 1-update MAPPO integration when `libtank_ffi.so` is built.
+1. Numerical equivalence: `TankActorNet.forward_sequence` vs step-by-step `TankActorNet.forward`
+   across random done resets and alive masks (`max_abs_diff < 1e-5`).
+2. CTDE MAPPO GAE + PPO update (actor-frozen critic warmup vs unfrozen actor update, finite loss).
+3. Wilson 95% CI & M4 anti-collapse promotion gate logic.
+4. Immutable CheckpointRegistry (rejects overwrite of existing checkpoint ID).
 """
 
 from __future__ import annotations
@@ -25,6 +26,65 @@ from training.eval_gauntlet import wilson_ci95  # noqa: E402
 from training.mappo import MAPPOConfig, MAPPOTrainer, RolloutBuffer  # noqa: E402
 from training.models import TankActorNet, TankCentralCriticNet  # noqa: E402
 from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
+
+
+def test_forward_sequence_parity() -> None:
+    """Catching test: vectorized [T*B] forward_sequence MUST match step-by-step forward."""
+    torch.manual_seed(123)
+    t_len, batch_size, hidden_dim = 10, 6, 64
+    actor = TankActorNet(hidden_dim=hidden_dim)
+    actor.eval()
+
+    self_vec = torch.randn(t_len, batch_size, 24)
+    # Alive flag at index 11 (mix of alive and dead tanks)
+    self_vec[:, :, 11] = (torch.rand(t_len, batch_size) > 0.2).float()
+    # One-hot class at 19:23
+    self_vec[:, :, 19:23] = 0.0
+    self_vec[:, :, 19] = 1.0
+
+    terrain = torch.randn(t_len, batch_size, 16)
+    ally_tokens = torch.randn(t_len, batch_size, 9, 15)
+    ally_mask = (torch.rand(t_len, batch_size, 9) > 0.5).float()
+    enemy_tokens = torch.randn(t_len, batch_size, 10, 17)
+    enemy_mask = (torch.rand(t_len, batch_size, 10) > 0.5).float()
+    global_vec = torch.randn(t_len, batch_size, 7)
+    h0 = torch.randn(batch_size, hidden_dim)
+    dones = (torch.rand(t_len, batch_size) > 0.8).float()
+
+    with torch.no_grad():
+        seq_m, seq_s, seq_t, seq_f, seq_h = actor.forward_sequence(
+            self_vec, terrain, ally_tokens, ally_mask, enemy_tokens, enemy_mask, global_vec, h0, dones
+        )
+
+        h = h0.clone()
+        ref_m, ref_s, ref_t, ref_f = [], [], [], []
+        for t in range(t_len):
+            if t > 0:
+                h = h * (1.0 - dones[t - 1]).unsqueeze(-1)
+            m, s, tg, f, h = actor(
+                self_vec[t],
+                terrain[t],
+                ally_tokens[t],
+                ally_mask[t],
+                enemy_tokens[t],
+                enemy_mask[t],
+                global_vec[t],
+                h,
+            )
+            ref_m.append(m)
+            ref_s.append(s)
+            ref_t.append(tg)
+            ref_f.append(f)
+
+        diffs = [
+            (seq_m - torch.stack(ref_m, dim=0)).abs().max().item(),
+            (seq_s - torch.stack(ref_s, dim=0)).abs().max().item(),
+            (seq_t - torch.stack(ref_t, dim=0)).abs().max().item(),
+            (seq_f - torch.stack(ref_f, dim=0)).abs().max().item(),
+            (seq_h - h).abs().max().item(),
+        ]
+        max_diff = max(diffs)
+        assert max_diff < 1e-5, f"forward_sequence parity drift: max_diff={max_diff:.2e}"
 
 
 def test_mappo_warmup_and_update() -> None:
@@ -155,10 +215,11 @@ def test_registry_and_promotion_gate() -> None:
 
 
 def main() -> None:
+    test_forward_sequence_parity()
     test_mappo_warmup_and_update()
     test_registry_and_promotion_gate()
     has_lib = default_lib_path(REPO_ROOT).exists()
-    print(f"M4_SMOKE_PASS ffi_cdylib_present={has_lib}")
+    print(f"M4_SMOKE_PASS seq_parity=ok ffi_cdylib_present={has_lib}")
 
 
 if __name__ == "__main__":

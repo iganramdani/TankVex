@@ -2,6 +2,7 @@
 
 Implements:
 - Shared fog-safe GRU Actor (`TankActorNet`) + Training-only Centralized Critic (`TankCentralCriticNet`)
+- Vectorized `[T*B]` pre-encoding before GRUCell loop for fast CUDA throughput
 - GAE (lambda=0.95, gamma=0.99 per 5 Hz decision step)
 - PPO clip (0.2), epochs (5-10, default 6), minibatch by envs (preserves GRU sequence continuity)
 - Linear entropy decay, value clipping + running return normalization, grad clip (0.5)
@@ -12,7 +13,7 @@ Implements:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -25,7 +26,6 @@ from training.models import (
     CRITIC_TOKEN_DIM,
     ENEMY_TOKEN_DIM,
     GLOBAL_DIM,
-    HEAD_DIMS,
     MAX_ALLY_SLOTS,
     MAX_ENEMY_SLOTS,
     SELF_DIM,
@@ -37,7 +37,7 @@ from training.models import (
 
 @dataclass
 class MAPPOConfig:
-    num_envs: int = 16
+    num_envs: int = 32
     rollout_steps: int = 128
     n_per_team: int = 2
     gamma: float = 0.99
@@ -55,6 +55,7 @@ class MAPPOConfig:
     critic_warmup_updates: int = 5
     post_warmup_actor_lr_scale: float = 0.5
     post_warmup_updates: int = 10
+    ff_weight: float = 0.5
     hidden_dim: int = 128
     seed: int = 42
 
@@ -248,7 +249,7 @@ class RolloutBuffer:
 
 
 class MAPPOTrainer:
-    """CTDE MAPPO optimizer with env-batched recurrent updates and critic warmup."""
+    """CTDE MAPPO optimizer with vectorized recurrent updates and critic warmup."""
 
     def __init__(
         self,
@@ -309,6 +310,7 @@ class MAPPOTrainer:
                 t_len = buf.steps
                 b_e = e_idx.size
                 n_a = buf.n_agents
+                b_agents = b_e * n_a
 
                 # Critic minibatch [T * B_e, ...]
                 c_tok = torch.as_tensor(buf.critic_tokens[:, e_idx], device=self.device).reshape(
@@ -345,54 +347,59 @@ class MAPPOTrainer:
                 if actor_frozen:
                     continue
 
-                # Actor recurrent sequence rollout along T for selected envs
-                h = torch.as_tensor(buf.h_in[0, e_idx], device=self.device).reshape(
-                    b_e * n_a, buf.hidden_dim
+                # Vectorized Actor minibatch: single bulk host->GPU transfer + [T*B] pre-encode
+                h0 = torch.as_tensor(buf.h_in[0, e_idx], device=self.device).reshape(
+                    b_agents, buf.hidden_dim
                 )
-                dones_t = torch.as_tensor(buf.dones[:, e_idx], device=self.device)  # [T, B_e]
-                new_logps = []
-                new_ents = []
-                for t in range(t_len):
-                    if t > 0:
-                        keep = (1.0 - dones_t[t - 1]).unsqueeze(-1).repeat(1, n_a).reshape(-1, 1)
-                        h = h * keep
-                    s_v = torch.as_tensor(buf.self_vec[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, SELF_DIM
-                    )
-                    ter = torch.as_tensor(buf.terrain[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, TERRAIN_DIM
-                    )
-                    a_t = torch.as_tensor(buf.ally_tokens[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM
-                    )
-                    a_m = torch.as_tensor(buf.ally_mask[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, MAX_ALLY_SLOTS
-                    )
-                    e_t = torch.as_tensor(buf.enemy_tokens[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM
-                    )
-                    e_m = torch.as_tensor(buf.enemy_mask[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, MAX_ENEMY_SLOTS
-                    )
-                    g_v = torch.as_tensor(buf.global_vec[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, GLOBAL_DIM
-                    )
-                    am = torch.as_tensor(buf.action_masks[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, ACTION_MASK_DIM
-                    )
-                    act_t = torch.as_tensor(buf.actions[t, e_idx], device=self.device).reshape(
-                        b_e * n_a, 4
-                    )
+                dones_t = (
+                    torch.as_tensor(buf.dones[:, e_idx], device=self.device)
+                    .unsqueeze(-1)
+                    .expand(t_len, b_e, n_a)
+                    .reshape(t_len, b_agents)
+                )
+                s_v = torch.as_tensor(buf.self_vec[:, e_idx], device=self.device).reshape(
+                    t_len, b_agents, SELF_DIM
+                )
+                ter = torch.as_tensor(buf.terrain[:, e_idx], device=self.device).reshape(
+                    t_len, b_agents, TERRAIN_DIM
+                )
+                a_t = torch.as_tensor(buf.ally_tokens[:, e_idx], device=self.device).reshape(
+                    t_len, b_agents, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM
+                )
+                a_m = torch.as_tensor(buf.ally_mask[:, e_idx], device=self.device).reshape(
+                    t_len, b_agents, MAX_ALLY_SLOTS
+                )
+                e_t = torch.as_tensor(buf.enemy_tokens[:, e_idx], device=self.device).reshape(
+                    t_len, b_agents, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM
+                )
+                e_m = torch.as_tensor(buf.enemy_mask[:, e_idx], device=self.device).reshape(
+                    t_len, b_agents, MAX_ENEMY_SLOTS
+                )
+                g_v = torch.as_tensor(buf.global_vec[:, e_idx], device=self.device).reshape(
+                    t_len, b_agents, GLOBAL_DIM
+                )
+                am = torch.as_tensor(buf.action_masks[:, e_idx], device=self.device).reshape(
+                    t_len * b_agents, ACTION_MASK_DIM
+                )
+                act_t = torch.as_tensor(buf.actions[:, e_idx], device=self.device).reshape(
+                    t_len * b_agents, 4
+                )
 
-                    m_lg, s_lg, t_lg, f_lg, h = self.actor(s_v, ter, a_t, a_m, e_t, e_m, g_v, h)
-                    dists = multi_head_distributions((m_lg, s_lg, t_lg, f_lg), am)
-                    lp = sum(d.log_prob(act_t[:, hi]) for hi, d in enumerate(dists))
-                    en = sum(d.entropy() for d in dists)
-                    new_logps.append(lp.reshape(b_e, n_a))
-                    new_ents.append(en.reshape(b_e, n_a))
+                m_lg, s_lg, t_lg, f_lg, _ = self.actor.forward_sequence(
+                    s_v, ter, a_t, a_m, e_t, e_m, g_v, h0, dones_t
+                )
+                flat_logits = (
+                    m_lg.reshape(t_len * b_agents, -1),
+                    s_lg.reshape(t_len * b_agents, -1),
+                    t_lg.reshape(t_len * b_agents, -1),
+                    f_lg.reshape(t_len * b_agents, -1),
+                )
+                dists = multi_head_distributions(flat_logits, am)
+                new_logp = sum(d.log_prob(act_t[:, hi]) for hi, d in enumerate(dists)).reshape(
+                    t_len, b_e, n_a
+                )
+                new_ent = sum(d.entropy() for d in dists).reshape(t_len, b_e, n_a)
 
-                new_logp = torch.stack(new_logps, dim=0)  # [T, B_e, N_a]
-                new_ent = torch.stack(new_ents, dim=0)
                 old_logp = torch.as_tensor(buf.logp[:, e_idx], device=self.device)
                 alive = torch.as_tensor(buf.alive_mask[:, e_idx], device=self.device)
                 adv = torch.as_tensor(norm_adv_np[:, e_idx], device=self.device).unsqueeze(-1)
