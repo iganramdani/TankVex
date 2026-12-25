@@ -1024,6 +1024,50 @@ def test_v3_4_1_bc_recipe_lock_and_ff_manifest() -> None:
             assert "--bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{mode}/{name} missing phase2/ff1.0"
 
 
+def test_v3_5_dual_slot3_kl_schedule_ablation() -> None:
+    import ast
+    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
+
+    ns = argparse.Namespace(
+        mode="dual-slot3",
+        num_envs=32,
+        rollout_steps=256,
+        gamma=0.997,
+        bc_steps=1536,
+        bc_epochs=15,
+        draw_penalty=0.30,
+        actor_lr=1e-4,
+        critic_lr=5e-4,
+        entropy_start=0.01,
+        entropy_end=0.003,
+        warmup_updates=15,
+        total_updates=150,
+        eval_every=50,
+        eval_seeds=8,
+        no_fail_fast_gates=False,
+        dry_run=True,
+    )
+    waves = _execution_waves(ns)
+    assert len(waves) == 2
+    assert [n for n, _ in waves[0]] == ["bc_stage_u00000"]
+    assert [n for n, _ in waves[1]] == ["arm_b_fast", "arm_b_hold"]
+
+    flat = dict(arm for w in waves for arm in w)
+    for name, cmd in flat.items():
+        assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{name} missing locked 512x10"
+        assert "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{name} missing BC Brawler lock"
+        assert "--eval-every 25 " in cmd, f"{name} missing --eval-every 25"
+
+    assert "--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 50 " in flat["arm_b_fast"]
+    assert "--kl-bc-start 0.05 --kl-bc-end 0.02 --kl-bc-decay-end-update 150 " in flat["arm_b_hold"]
+    assert "--device cuda:0 " in flat["arm_b_fast"]
+    assert "--device cuda:1 " in flat["arm_b_hold"]
+
+    remote_code = build_remote_script(ns)
+    ast.parse(remote_code)
+    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1044,6 +1088,7 @@ def main() -> None:
     test_v3_3_expert_floor_and_bc_coverage()
     test_v3_4_mappo_alignment_and_bc_brawler_lock()
     test_v3_4_1_bc_recipe_lock_and_ff_manifest()
+    test_v3_5_dual_slot3_kl_schedule_ablation()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1059,7 +1104,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

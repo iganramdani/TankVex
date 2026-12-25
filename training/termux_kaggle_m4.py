@@ -258,6 +258,45 @@ def _stage_and_arm_commands(args: argparse.Namespace) -> Tuple[Optional[Tuple[st
                 ),
             ],
         )
+    if args.mode == "dual-slot3":
+        base_v35 = (
+            f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
+            f"--gamma {args.gamma} --bc-steps 512 --bc-epochs 10 "
+            "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0 "
+            f"--draw-penalty {args.draw_penalty} "
+            f"--actor-lr {args.actor_lr} --critic-lr {args.critic_lr} "
+            f"--entropy-start {args.entropy_start} --entropy-end {args.entropy_end} "
+            f"--warmup-updates {args.warmup_updates} --total-updates {args.total_updates} "
+            f"--eval-every 25 --eval-seeds {args.eval_seeds} "
+            "--eval-batch-size 16 --autosave-every 25"
+        )
+        bc_stage_v35 = (
+            "bc_stage_u00000",
+            (
+                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
+                f"{base_v35} --bc-only --save-bc-ckpt {BC_SHARED_CKPT}{ff_flag} "
+                "--registry-dir /kaggle/working/m4_bc_stage"
+            ),
+        )
+        return (
+            bc_stage_v35,
+            [
+                (
+                    "arm_b_fast",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
+                    f"--load-bc-ckpt {BC_SHARED_CKPT} --skip-u00000-eval{ff_flag} "
+                    f"--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 50 "
+                    f"{base_v35} --registry-dir /kaggle/working/m4_arm_b_fast",
+                ),
+                (
+                    "arm_b_hold",
+                    f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 42 --bc-seed 7001 "
+                    f"--load-bc-ckpt {BC_SHARED_CKPT} --skip-u00000-eval{ff_flag} "
+                    f"--kl-bc-start 0.05 --kl-bc-end 0.02 --kl-bc-decay-end-update 150 "
+                    f"{base_v35} --registry-dir /kaggle/working/m4_arm_b_hold",
+                ),
+            ],
+        )
     return (
         None,
         [
@@ -434,7 +473,7 @@ def extract_live_telemetry_lines(log_text: str) -> List[str]:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Push & live-poll TankVex M4 Kaggle GPU T4 x2 job from Termux (v3.2)")
-    p.add_argument("--mode", choices=["smoke", "bc-ablation", "bc-v33", "dual-slot1", "dual-slot2", "train"], default="smoke")
+    p.add_argument("--mode", choices=["smoke", "bc-ablation", "bc-v33", "dual-slot1", "dual-slot2", "dual-slot3", "train"], default="smoke")
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--gamma", type=float, default=0.997)
@@ -459,6 +498,7 @@ def main() -> None:
         "bc-v33": "TankVex M4 BC v33 GPU",
         "dual-slot1": "TankVex M4 Dual Slot1 GPU",
         "dual-slot2": "TankVex M4 Dual Slot2 GPU",
+        "dual-slot3": "TankVex M4 Dual Slot3 GPU",
         "train": "TankVex M4 Train GPU",
     }
     title = title_map[args.mode]
