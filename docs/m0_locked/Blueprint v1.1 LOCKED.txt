@@ -1,0 +1,228 @@
+BLUEPRINT v1.1 LOCKED — TANKVEX (TANK 10v10 PURE SIMULATION)
+Date: 2026-12-25
+Status: LOCKED (M0 Freeze under Yolo Full Authority; Yolo may override anytime)
+Authors: Gemini & Muse (Final Decision Maker: Yolo)
+Grounded On: Master Spec Tank 10v10 Terbaru.txt (Spec v0.3) + Tank Blueprint Conversation (08:58 - 10:07 WIB)
+
+================================================================================
+NON-NEGOTIABLE CORE LAWS
+================================================================================
+1. Pure 10v10 Tank Battle Simulation: No capture points, score modes, repair pads, respawn, economy, production, shop, inventory, hero skills, or items.
+2. Yolo Only Watches: Android app is a spectator viewer, never player-controlled.
+3. No Hardcoded Tactics: Learned policy owns all tactics; execution layer owns only physical legality and safety; rule_bot is baseline/opponent/test only.
+4. Single Source of Simulation Truth: Rust (tank_core) is the sole authority. Kotlin never recalculates combat; Python never reimplements combat math.
+5. Original & License-Free: Fictional original tank designs, maps, UI, audio; permissive code dependencies only (MIT / Apache-2.0 / BSD).
+6. Zero-GC Hot Paths: Zero heap allocation per tick in Rust hot loop; preallocated primitive double-buffers in Kotlin; preallocated tensors in ML.
+
+================================================================================
+1. SCOPE SPLIT: tank_core v0.1 (M1-M4) vs DEFERRED FEATURES (M5-M6)
+================================================================================
+IN SCOPE — v0.1 / M1-M4 (Until MAPPO 2v2 Beats rule_bot):
+- Deterministic 30 Hz simulation, 5 Hz agent decision cadence (every 6 ticks).
+- 3 direct-fire classes: Light, Medium, Heavy (AP shells only).
+- Movement kinematics, hull/turret independent rotation, 5 m nav grid, collision separation, 1.5 s stuck recovery.
+- Swept segment projectile collision vs tank OBB and terrain blockers (tick-accurate 30 Hz).
+- 2D horizontal armor angling + integer plate slope % + overmatch + ricochet guard (RICOCHET_BRADS = 12743) + clamped cos + penetration drop-off (pen_x800 > effective_armor_mm * 800).
+- Damage model v0.1: Permanent HP + deterministic Track disable (immobilized) + Gun disable (cannot fire). Wrecks remain as physical obstacles.
+- Split LOS/Detection: 5 Hz symmetric LOS geometry cache (with cell-crossing invalidation) + asymmetric per-observer detection + tick-accurate firing reveal & death/disable events.
+- Anti-stalemate: 8-minute clock (14,400 ticks) + 45 s idle exposure signature.
+- Deterministic versioned replay with content hashes + periodic state hash (x86_64 & arm64-v8a verified).
+
+DEFERRED — M5 (5v5 Forest/Town Expansion):
+- Artillery class (HE splash distance decay, module/track damage, suppression, min range 180 m, ally spotting required — exact splash armor-reduction formula finalized at M5 entry).
+- Forest/town tactical map & river/bridge traversal rules (if needed).
+- Optional gated spotting-assist reward shaping & optional pointer-head upgrade ONLY if M4/M5 replay audit justifies them.
+
+DEFERRED — M6 (10v10 Full Battlefield & Realism Polish):
+- Ammo rack RNG detonation and crew incapacitation.
+- Burning wreck smoke LOS blocker (timed duration).
+- Near-miss suppression for direct fire.
+- Additional shell types (APCR, HEAT, HE for direct-fire classes).
+- Stance signal head (advance/hold/retreat/flank) — only after 10v10 baseline converges without learned comms.
+
+================================================================================
+2. REPOSITORY STRUCTURE & SIMULATOR MODULE MAP
+================================================================================
+Repo Layout (Tankvex):
+- crates/tank_core/ — Deterministic headless Rust simulator (#![deny(unsafe_code)])
+- crates/tank_ffi/  — Thin C-ABI / PyO3 / JNI bridge (isolated unsafe only here)
+- training/         — Python MAPPO trainer, PFSP league, eval suite, checkpoint registry
+- android/          — Kotlin Android spectator viewer (Tankvex Spectator, Helio G85 / 4 GB RAM class target)
+- assets/           — Original fictional assets + LICENSE_LEDGER.md
+- docs/             — Frozen snapshots (Master Spec, Blueprint, Balance Table)
+- tests/            — Golden replays, armor/pen matrix, LOS, nav, determinism CI
+
+Module Map (crates/tank_core/src/):
+1.  fixed.rs       — Fixed-point types, i64 arithmetic helpers, 4,096-entry Q15 LUT (nearest-entry), deterministic integer atan2 & isqrt, self-contained SplitMix64 + Xoshiro256** RNG streams.
+2.  config.rs      — Versioned ClassTable, MapConfig, RulesConfig + canonical FNV-1a content hashes.
+3.  state.rs       — Zero-GC SoA WorldState (fixed arrays: 20 tanks, 64 projectiles, 128-entry priority event ring). Zero Vec growth after init.
+4.  map.rs         — 200x200 grid (5 m/cell = 1,000x1,000 m), deterministic JSON loader, 180-deg rotational symmetry validator, 5 m nav cost grid (minimum passable corridor >= 2 cells = 10 m).
+5.  physics.rs     — Sub-mm/micrometer integration, OBB/circle separation steering, 30 Hz swept segment vs OBB/terrain earliest-impact solver, 1.5 s stuck detector + reverse-and-repath recovery.
+6.  combat.rs      — Hit sector (F/S/R on OBB), 2D horizontal impact angle, i64 overmatch/ricochet/clamped-cos effective armor, pen_x800 drop-off, HP + deterministic Track/Gun module damage.
+7.  sensors.rs     — DDA grid raycast LOS (symmetric geometry cached at 5 Hz with cell-crossing invalidation), asymmetric per-observer detection, tick-accurate firing reveal (600 m) & death/disable updates, per-team last-known memory with tick age, 45 s idle dust/engine signature.
+8.  execution.rs   — STRICTLY PHYSICAL execution layer:
+    - ALLOWED: A*/flow waypoint pathing, obstacle avoidance, anti-stuck recovery, hull/turret slewing, target leading on currently visible targets (explicitly acknowledged as intentional physical execution-layer aim assist), collision separation, illegal-action masking.
+    - FORBIDDEN: Choosing target, deciding retreat/flank/hold, holding fire for tactical reasons, or overriding policy move direction except momentary collision/terrain legality.
+9.  observation.rs — Egocentric entity-token builder using STABLE ally_id (0..8) and STABLE enemy_id (0..9) + binary masks (no threat re-sorting jitter).
+10. action.rs      — Multi-Discrete action decoder + physical legality mask generator (logs mask reasons for fire-paralysis audit).
+11. reward.rs      — M4 bounded zero-sum HP shaping + separate friendly-fire safety penalty + attribution event counters.
+12. replay.rs      — Binary replay header with content hashes, action log, FNV-1a 64-bit state hash checkpoints every 30 ticks.
+13. rule_bot.rs    — Handcrafted baseline (4 lightweight personalities in M2: Brawler, Flanker, Defensive, Sniper/Overwatch) for curriculum/regression ONLY (never product brain).
+
+================================================================================
+3. PHYSICAL TANK DIMENSIONS, FIXED-POINT DETERMINISM & DATA CONTRACTS
+================================================================================
+Physical Tank Dimensions (Locked for M1 OBB, Hit Sector, Nav & LOS):
+- Light:  Hull 6,200 x 3,100 mm (OBB half-extents 3,100 x 1,550 mm), turret radius 1,200 mm, height / LOS origin 2,100 mm, separation radius 3,500 mm.
+- Medium: Hull 7,000 x 3,500 mm (OBB half-extents 3,500 x 1,750 mm), turret radius 1,400 mm, height / LOS origin 2,400 mm, separation radius 4,000 mm.
+- Heavy:  Hull 7,600 x 3,800 mm (OBB half-extents 3,800 x 1,900 mm), turret radius 1,600 mm, height / LOS origin 2,700 mm, separation radius 4,400 mm.
+- Artillery [M5]: Hull 7,200 x 3,400 mm (OBB half-extents 3,600 x 1,700 mm), casemate radius 1,300 mm, height 2,500 mm, separation radius 4,000 mm.
+- Hit Sector on OBB: Front = forward OBB face, Rear = rear OBB face, Side = left/right OBB faces (corner ties resolve to front/rear based on dominant axis).
+
+Fixed-Point & Determinism Rules (Zero Platform Float in Authoritative State):
+- Tank Position: i32 mm (0..1,000,000 mm) + i16 rational sub-mm remainder (denominator 30) per axis -> zero cumulative integration drift at 30 Hz.
+- Projectile Position: i64 micrometers (1 m = 1,000,000 um; AP shell 800 m/s = 26,666,666 um/tick + remainder 20/30 um) -> zero drift across 900 m flight.
+- Heading / Angle: u16 Brads (0..65535 = 0..360 deg; natural wrapping math). RICOCHET_BRADS: u16 = 12743 (70 deg). Turret slew and hull turn use rational tick accumulators.
+- Trig LUT & Rounding: 4,096-entry i32 Q15 table (-32768..+32768), nearest-entry index ((brad + 8) >> 4) & 4095 (max error 0.044 deg). Integer division uses canonical Rust truncation toward zero on non-negative i64 intermediates. Integer atan2 uses deterministic CORDIC/octant LUT (max error <= 0.1 deg), golden-tested on x86_64 and arm64-v8a.
+- Intermediate Precision: ALL armor, penetration, damage, and distance multiplications MUST promote operands to i64 before multiplying (prevents i32 overflow).
+- RNG Streams: Self-contained pure-Rust SplitMix64 (seed expansion) + Xoshiro256** (zero external RNG crate drift), split into 3 independent streams: rng_combat, rng_spawn, rng_bot.
+- Canonical State Hash: FNV-1a 64-bit over little-endian canonical serialization of ALL authoritative state: tank SoA (pos, rem, vel, headings, HP, ammo, reload, module flags, idle ticks, last-known memory), active projectiles (pos_um, rem, vel, owner), execution anti-stuck timers, and all 3 RNG stream states.
+- Event Ring Overflow Policy (128 slots/tick): Drop lowest-priority cosmetic events (dust/tracks) first; NEVER drop combat, hit, disable, death, or friendly-fire events; increment event_overflow_count (assert == 0 in CI). EventRing emits deterministic interest events for read-only viewer consumption.
+
+Deterministic Armor Angling & Penetration Order of Operations (i64):
+1. Determine struck OBB face (Front / Side / Rear) and 2D horizontal impact_angle_brads (0..16384 = 0..90 deg).
+2. OVERMATCH CHECK FIRST: auto_no_ricochet = (shell_caliber_mm >= base_armor_mm * 3).
+3. RICOCHET CHECK BEFORE DIVISION: if !auto_no_ricochet && impact_angle_brads >= 12743 -> ShellOutcome::Ricochet (0 HP, emit spark event).
+4. CLAMPED EFFECTIVE ARMOR (i64, integer slope_pct = 105 / 110 / 115 / 100):
+   cos_q15 = max(lut_cos(impact_angle_brads), 11207)  // cos(70 deg) in Q15
+   effective_armor_mm = ((base_armor_mm as i64) * (slope_pct as i64) * 32768) / (100 * (cos_q15 as i64))
+5. LINEAR PENETRATION DROP-OFF WITHOUT PREMATURE FLOOR (d = clamp(distance_m, 100, 900), i64):
+   pen_x800 = (pen_100 as i64) * 800 - ((pen_100 - pen_900) as i64) * ((d - 100) as i64)
+   (Variance locked to 0% through M4.)
+6. RESOLUTION: if pen_x800 > effective_armor_mm * 800 -> Penetration (apply alpha_damage + deterministic Track/Gun hit check). Else -> NonPenetration (0 HP; side-plate hit still applies deterministic track damage).
+7. MODULE DISABLE v0.1 (Deterministic, No RNG):
+   track_hp = 200, gun_hp = 200.
+   Side plate hit reduces track_hp by (alpha_damage * 50) / 100.
+   Front plate penetration reduces gun_hp by (alpha_damage * 35) / 100.
+   Module disabled when module_hp <= 0.
+
+Closed Disabled, Elimination & Timeout Combat Power Rules:
+- Destroyed: HP <= 0 (becomes non-targetable physical wreck obstacle).
+- Disabled (Eliminated for win check): (track_disabled && gun_disabled) OR (ammo == 0 && !any_living_ally_artillery). In v0.1 (no artillery), ammo == 0 immediately marks tank Disabled (eliminated) so matches never stall with empty-ammo scouts. Once Disabled, tank's remaining HP is zeroed for combat-power and HP-delta accounting (cannot be farmed).
+- Alive & Combat-Effective: Immobilized (track disabled) but firing = alive; gun disabled but moving/spotting = alive.
+- Timeout (tick == 14,400 = 8 min) or Mutual 0 Ammo — Integer Surviving Combat Power Formula (i64, zero float):
+  class_weight_x10: Light=10, Medium=14, Heavy=20, Artillery=12.
+  ammo_num = 4 + min(ammo_remaining, 4)  // 4..8 representing 0.5..1.0 scaled by 8
+  tank_power = (class_weight_x10 * hp_remaining * ammo_num * 1000) / (hp_max * 8)
+  CombatPower(team) = sum of tank_power over combat-effective tanks.
+  (Ammo factor saturates at 4 shells to prevent ammo-hoarding exploits; timeout win reward is +0.6 vs elimination +1.0 to discourage stalling.)
+
+ReplayHeader & RenderSnapshot:
+- ReplayHeader: magic[4], sim_ver, map_ver, class_table_ver, map_content_hash, class_table_hash, rules_config_hash, model_blue_hash, model_red_hash, match_seed, tick_rate(30), decision_interval(6), ff_pct.
+- RenderSnapshot (Rust -> Kotlin FFI): Flat preallocated primitive arrays (~4 KiB/tick), double-buffered in Kotlin for 60 FPS Zero-GC interpolation.
+
+================================================================================
+4. BALANCE TABLE v1.0, PENETRATION MATRIX & TTK MATRIX
+================================================================================
+Team Composition (10v10): 3 Light, 4 Medium, 2 Heavy, 1 Artillery [M5+].
+
+Class Stats Table (v1.0 Starting Baseline):
+- Light  [v0.1]: HP 650  | Armor F60/S35/R25  | Slope 105% (Eff 0 deg: F63/S36/R26)   | Calib 76 mm  | Pen 110->85 mm  | Alpha 140 | Reload 5 s  | Speed 16 m/s | View 520 m | Ammo 36
+- Medium [v0.1]: HP 900  | Armor F100/S55/R40 | Slope 110% (Eff 0 deg: F110/S60/R44)  | Calib 90 mm  | Pen 150->120 mm | Alpha 220 | Reload 7 s  | Speed 13 m/s | View 470 m | Ammo 32
+- Heavy  [v0.1]: HP 1300 | Armor F160/S80/R55 | Slope 115% (Eff 0 deg: F184/S92/R63)  | Calib 120 mm | Pen 185->155 mm | Alpha 340 | Reload 10 s | Speed 10 m/s | View 430 m | Ammo 26
+- Artillery [M5]: HP 600 | Armor F45/S30/R25  | Slope 100%                            | Calib 152 mm | HE Splash Only  | Reload 14 s | Speed 9 m/s | View 400 m | Ammo 20 | Min 180 m, Max 900 m, ally spot required. (Exact HE splash armor-reduction & suppression formulas are a M5 design deliverable.)
+
+Penetration Matrix at 0 deg Horizontal Impact (Condition: pen_x800 > effective_armor_mm * 800):
+- Light vs Light   (F63/S36/R26):   Penetrates F/S/R at ALL ranges (100-900 m).
+- Light vs Medium  (F110/S60/R44):  Front NON-PEN at all ranges (88,000 > 88,000 is false -> MUST flank); Side/Rear PEN at all ranges (100-900 m).
+- Light vs Heavy   (F184/S92/R63):  Front NON-PEN at all ranges; Side PEN at 100-600 m (600 m: 75,500 > 73,600), NON-PEN at 900 m (68,000 < 73,600); Rear PEN at all ranges.
+- Medium vs Light  (F63/S36/R26):   Penetrates F/S/R at ALL ranges (100-900 m).
+- Medium vs Medium (F110/S60/R44):  Penetrates F/S/R at ALL ranges (100-900 m).
+- Medium vs Heavy  (F184/S92/R63):  Front NON-PEN at all ranges (-> MUST flank); Side/Rear PEN at all ranges (100-900 m).
+- Heavy vs Light & Medium:          Penetrates F/S/R at ALL ranges (100-900 m).
+- Heavy vs Heavy   (F184/S92/R63):  Front PEN ONLY at d <= 126 m and ~0 deg (148,000 - 30*(d-100) > 147,200), NON-PEN at 300/600/900 m (intentional flank/brawl design); Side/Rear PEN at all ranges.
+
+Exact Ideal TTK Matrix (100% Penetrating Hits, First Shot at t = 0: TTK = (ceil(HP / alpha) - 1) * reload):
+- Light  (140 / 5s)  vs: Light = 20 s (5 hits) | Medium (S/R) = 30 s (7 hits) | Heavy (S/R) = 45 s (10 hits)
+- Medium (220 / 7s)  vs: Light = 14 s (3 hits) | Medium = 28 s (5 hits)       | Heavy (S/R) = 35 s (6 hits)
+- Heavy  (340 / 10s) vs: Light = 10 s (2 hits) | Medium = 20 s (3 hits)       | Heavy (S/R or <=126m F) = 30 s (4 hits)
+
+================================================================================
+5. BRAIN ARCHITECTURE, OBSERVATION & ACTION SCHEMA (v1.1)
+================================================================================
+Algorithm: CTDE MAPPO (Set-Based Centralized Critic, Decentralized Shared Actor). Baselines: rule_bot (4 personalities), IPPO, older checkpoints.
+
+Observation Schema v1.1 (Zero Fog-of-War Leak, Exact Dimensions, Stable IDs):
+1. Self Vector (EXACTLY 24 floats): pos_x_norm, pos_y_norm (2), hull_sin/cos (2), turret_sin/cos (2), turret_hull_delta_sin/cos (2), speed_frac (1), hp_frac (1), ammo_frac (1), reload_frac (1), track_disabled (1), gun_disabled (1), class_onehot (4), idle_exposure_frac (1), terrain_speed_factor (1), in_forest_concealment (1), recently_fired_flag (1), under_fire_flag (1), time_since_last_shot_frac (1).
+2. Terrain / Cover Probes (16 floats): 8 egocentric rays (every 45 deg): [dist_to_blocker_norm, cover_flag].
+3. Ally Entity Tokens (STABLE ally_id 0..8 -> 9 slots x 15 floats + binary mask): rel_x, rel_y, dist_norm, rel_hull_sin/cos (5), class_onehot (4), hp_frac, reload_ready_flag, firing_flag, track_disabled, gun_disabled, alive_mask (6). Never re-sorted.
+4. Enemy Entity Tokens (STABLE enemy_id 0..9 -> 10 slots x 17 floats + binary mask): rel_x, rel_y, dist_norm, rel_hull_sin/cos (5), rel_turret_sin/cos (2), class_onehot (4), last_known_hp_frac, visible_now_flag, memory_age_norm, firing_flag, in_gun_arc_flag, threat_score (6). When visible_now_flag == 0, rel_x/y and last_known_hp_frac explicitly represent stale memory (with memory_age_norm > 0). Empty/unseen slots = all 0.0, mask = 0. Never re-sorted in M3-M4.
+5. Global Coarse Team State (7 floats — Zero Omniscient Leak): alive_allies_frac, known_eliminated_enemies_frac (ONLY confirmed destroyed/disabled — NOT omniscient alive count), team_hp_frac, match_time_frac, ff_curriculum_weight, map_scale_norm, phase_id.
+
+Actor & Set-Based Critic Network (Compact, Helio G85 Class Friendly):
+- Actor: Self MLP (24->64) + Terrain MLP (16->32) + Global MLP (7->16) + Shared Ally MLP (15->48, masked pooling) + Shared Enemy MLP (17->64, masked 1-2 head attention) -> Concat (224) -> FC(128) -> GRU(128) -> Action Heads (~150K-250K params).
+- Centralized Critic (Training Only, M3+): Set-based entity encoder for all tanks (1..20 dynamic) + masked pooling/attention + global token (phase, alive counts, combat power diff, time remaining). Uses critic warmup (actor frozen) + temporary actor LR drop at curriculum transitions (2v2 -> 5v5 -> 10v10).
+
+Action Space v1.1 (Multi-Discrete, 4 Heads — Unambiguous Semantics):
+1. move_dir: Discrete(9) -> 8 egocentric desired velocity directions (0..315 deg, step 45 deg) + [8: Stop].
+2. speed_level: Discrete(3) -> [0: Slow 35%], [1: Cruise 65%], [2: Full 100%]. Hull execution turns toward move_dir; if move_dir is 135..225 deg behind hull AND speed_level == 0, hull executes tactical reverse at 35% without turning around.
+3. target_slot: Discrete(12) -> Stable enemy_id 0..9 + [10: Scan Front] + [11: Hold Turret]. (Pointer-head deferred to M5/M6 ONLY if replay audit proves target-switching error.)
+4. fire_cmd: Discrete(2) -> [0: Hold Fire], [1: Fire].
+   - Physical Legality Mask (logged for audit): forces 0 ONLY if reload > 0, ammo == 0, gun_disabled, or aim_error_deg > AIM_TOLERANCE_DEG (2.5 deg).
+   - Blind-fire at a last-known enemy slot is permitted when aligned; target leading applies ONLY to visible targets and is explicitly documented as physical execution-layer aim assist.
+   - [M6 Upgrade Path]: Add stance_signal Discrete(4) only after 10v10 baseline converges.
+
+================================================================================
+6. REWARD v1.1 (CONSISTENT ACCOUNTING & ANTI-HACKING)
+================================================================================
+1. Team Outcome (Dominant):
+   - Elimination Win / Loss: +1.0 / -1.0
+   - Timeout Combat Power Win / Loss: +0.6 / -0.6 (Draw: 0.0)
+2. Bounded Zero-Sum Team HP Delta (Shaping, NOT claimed exact potential-based under gamma < 1):
+   - r_hp = w_hp * (enemy_hp_lost - ally_hp_lost) / team_initial_hp
+   - Hard cap: w_hp = 0.20 (cumulative episode magnitude <= 0.20).
+3. Staged Friendly Fire Penalty (Separate Safety Penalty):
+   - r_ff = -0.15 * (ff_damage / victim_max_hp) * curriculum_ff_scale, capped at -0.15 per episode.
+   - Curriculum scale: 0% in G1-G2, 50% in G3, 100% in G4+ & Spectator.
+- Total Accounting: Max combined non-terminal magnitude = 0.20 + 0.15 = 0.35 (strictly below +0.6 timeout win and +1.0 elimination win). NO -wasted_shot and NO -exposure_without_cover in M4. Promotion NEVER by reward alone.
+
+================================================================================
+7. REPRODUCIBLE THROUGHPUT GATE & MILESTONE GATES (M0-M7)
+================================================================================
+Reproducible Throughput Hard Gate (Mandatory at M1 & M3):
+- Build: cargo bench --release (thin LTO, native CPU on x86_64 CI/Kaggle; arm64-v8a on Android).
+- Scenario: 1,000 x 1,000 m mirrored map (200x200 5 m grid), 10v10 active tanks with rule_bot policies, 5 Hz LOS geometry cache + asymmetric detection + 30 Hz swept projectiles.
+- Separate metrics reported for: (a) Pure Rust headless (with zero-copy obs build) vs (b) Python FFI batched step loop, with full CPU/compiler/scenario metadata.
+- Targets:
+  * Pure Rust single-core 2v2 (with obs): >= 50,000 ticks/s.
+  * Pure Rust single-core 10v10 (with obs): >= 15,000 ticks/s (~3,750 full 8-min matches/hr/core).
+  * Pure Rust obs_build (20 tanks, zero-copy): < 50 us/step (FFI marshaling measured separately).
+  * 4-core Python FFI aggregate 10v10 rollout: >= 2,000 full 8-min matches/hr (>= 8,000 ticks/s end-to-end).
+  * Android Helio G85 class (4 GB RAM): batch-20 inference < 5 ms measured on actual M3 exported model.
+
+================================================================================
+8. EVALUATION PROTOCOL & RISK MITIGATION
+================================================================================
+- Mirrored Seed Suite: N >= 50 fixed seeds played twice (Blue=A/Red=B and Blue=B/Red=A) -> 100+ games per eval, zero map-side bias.
+- Promotion Gate: Wilson 95% CI lower bound > 55% vs predecessor/baseline, draw rate < 15%, and >= 40% win rate floor vs each M2 rule_bot personality.
+- Behavior Replay Audit (Wins AND Losses): Idle/camping < 20%, zero fire paralysis, friendly fire < 2% of team damage (G4+), no suicide rush, no artillery-only dominance, per-class tactical metrics (M4+), and Spectator Drama Metrics (M6+).
+- Versioned Checkpoint Registry: Records sim_ver, map_ver, class_table_ver, rule_bot_personality_ver, seed_suite_ver, critic_ver, and obs_schema_ver.
+
+================================================================================
+9. ANDROID SPECTATOR VIEWER SCOPE (HELIO G85 / 4 GB CLASS)
+================================================================================
+- Target Hardware Class: Helio G85 / 4 GB RAM, arm64-v8a, GitHub Releases APK.
+- Strict Spectator Menus: Watch Battle | Replay | Brain League | Training Stats | Settings.
+- Auto-Director Camera: Rust EventRing emits deterministic interest events; Kotlin viewer computes read-only camera interest score + smooth hysteresis (default visible width ~260 m, full Yolo manual override).
+- Stage 1 (M7 v1 — Proof of Fun): Tactical 2D/2.5D Top-Down Viewer in Kotlin + Jetpack Compose Canvas (Zero-GC 60 FPS, APK < 5 MB).
+- Stage 2 (M7 v2 — Final Vision): MOBA-like angled 2.5D/3D spectator camera (default 260 m width, zoom 90-700 m) with original low-poly tanks & instanced terrain.
+- Runtime Benchmark Gate: Benchmark pure-Rust tract first on real M3 model; fallback to ONNX Runtime Mobile if batch-20 > 5 ms or GRU/attention ops unstable.
+
+================================================================================
+10. LOCKED EXECUTION DECISIONS (LOCKED UNDER YOLO FULL AUTHORITY)
+================================================================================
+1. Repository & Project Name: Tankvex (crates: tank_core, tank_ffi; Android app: Tankvex Spectator).
+2. Penetration Roll Variance: 0% deterministic through M4; seeded +/-5% only as M5+ experiment if audit shows frontal duels too rigid.
+3. Android Inference Runtime Priority: Benchmark pure-Rust tract first on real M3 model; fallback ONNX Runtime Mobile if > 5 ms or unstable GRU/attention ops.
+4. Primary Training Compute: Kaggle GPU T4 x2 primary (M4-M6), Colab T4 fallback, local/CI CPU (M1-M3).
+5. Balance Table v1.0 & Frontal Penetration Design: Approved (flank mandatory vs heavier front; Heavy vs Heavy frontal pens d <= 126 m near 0 deg via pen_x800).

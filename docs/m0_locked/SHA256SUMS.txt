@@ -1,0 +1,3 @@
+05e761f9467c0c232de4bcb9a32ede4227eeaed6d44e8e5732b3460acd26c42e  Blueprint v1.1 LOCKED.txt
+158545dc295f2431300805e99c6b605edb7fe06a8211661c2ec5fb2847c0fd9d  Master Spec v0.4 LOCKED.txt
+b7b9c563d50ca1a7041a100a804fe9e26378d3b4d8f9cfceeab6a225d6434944  Blueprint v1.2 Workflow and Formula Lock LOCKED.txt

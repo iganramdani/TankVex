@@ -1,0 +1,498 @@
+================================================================================
+TANKVEX — MASTER SPEC v0.4 LOCKED (M0 SNAPSHOT)
+Date: 2026-12-25
+Status: LOCKED M0 SNAPSHOT (Under Yolo Full Authority; Yolo may override anytime)
+Supersedes: Master Spec Tank 10v10 Terbaru.txt (Spec v0.3 PROPOSAL)
+Authoritative Companion Locks:
+  - Blueprint v1.1 LOCKED.txt
+  - Blueprint v1.2 Workflow and Formula Lock LOCKED.txt
+================================================================================
+
+M0 LOCKED DELTAS FROM SPEC v0.3 -> v0.4 (AUTHORITATIVE OVERRIDES):
+1. Project/Repo Name: Tankvex (crates/tank_core, crates/tank_ffi, android/ Tankvex Spectator).
+2. Scope Split: tank_core v0.1 (M1-M4) includes Light/Medium/Heavy AP direct-fire, HP + deterministic Track/Gun disable, 2D horizontal armor angling, swept collision, 5 Hz LOS geometry cache + tick-accurate combat/firing reveal. Artillery HE splash (NOT 170 mm frontal pen), ammo rack RNG, crew, smoke LOS, suppression, and river/bridge are deferred to M5-M6.
+3. Execution Layer vs No Hardcoded Tactics: Policy owns all tactical intent; Execution Layer strictly owns physical legality/safety (pathing, anti-stuck, collision separation, turret slew, target leading on visible targets, legality masking).
+4. Armor/Penetration/CombatPower Math (Pure i64, Zero Float):
+   - RICOCHET_BRADS = 12743 (70 deg), COS_MIN_Q15 = 11207, overmatch check first.
+   - effective_armor_mm = (base_armor_mm * slope_pct * 32768) / (100 * cos_q15).
+   - pen_x800 = pen_100 * 800 - (pen_100 - pen_900) * (clamp(d, 100, 900) - 100); penetration iff pen_x800 > effective_armor_mm * 800 (0% variance through M4).
+   - Surviving Combat Power uses pure integer tank_power formula (zero float).
+5. Brain & Observation/Action Contract:
+   - Shared Entity Encoder + GRU Actor with STABLE ally_id (0..8) and STABLE enemy_id (0..9) (no threat re-sorting jitter); self=24, ally=9x15, enemy=10x17, global=7 (known_eliminated_enemies_frac, zero omniscient leak).
+   - Set-based Centralized Critic (dynamic 1..20 tanks) from M3 with critic warmup on 2v2 -> 5v5 -> 10v10 transitions.
+   - Multi-Discrete 4-head action space (move_dir, speed_level, target_slot, fire_cmd); stance signal deferred to M6.
+6. Reward & Anti-Collapse:
+   - M4 reward strictly win/loss (+1/-1 elimination, +0.6/-0.6 timeout), bounded zero-sum HP delta (w=0.20), and staged FF safety penalty (cap -0.15; total non-terminal <= 0.35). No wasted-shot or exposure penalty in M4.
+   - M2 introduces 4 lightweight rule_bot personalities (Brawler, Flanker, Defensive, Sniper/Overwatch); M4 adds heterogeneous 2v2 + per-class metrics + >=40% floor vs each personality; M6 adds PFSP diversity + Spectator Drama Metrics + versioned registry + loss replay audit.
+7. Map v1 & Android Spectator:
+   - Map v1: 1000x1000 m deterministic JSON, 180-deg rotational symmetry, 3 anti-camping corridors (Ridge/Heavy, Forest/Ruins, Open Valley) + M1 map validator.
+   - Android Spectator (Helio G85 / 4 GB class): Stage 1 Tactical 2D/2.5D Canvas -> Stage 2 MOBA angled camera; Auto-Director Camera computed read-only in Kotlin from RenderSnapshot + Rust EventRing interest events; pure-Rust tract benchmarked first on M3 model before ONNX Runtime Mobile fallback.
+8. Preserved Core Law: "Yolo only watches." (Yolo is the project owner's name — kept intact).
+
+================================================================================
+FULL BASELINE TEXT (SPEC v0.3 PRESERVED VERBATIM BELOW FOR TRACEABILITY)
+================================================================================
+
+Tank 10v10 Pure Simulation - Spec v0.3
+Date: 2026-12-25
+Status: PROPOSAL - design text updated, no repo changed
+
+VISION
+- Pure tank battle simulation, 10v10, like real life.
+- No game modes: no capture points, score, repair pads, respawn, economy, production, base destruction, shop, inventory, hero skills, or items.
+- Yolo only watches. The product is the brain + deterministic simulator + MLOps loop.
+- Android app is a spectator viewer, not a player-controlled game.
+- Camera: MOBA-like angled spectator camera with pan, zoom, follow tank, minimap, pause, and speed control.
+
+WIN CONDITION
+- Destroy or disable all enemy tanks.
+- Training evaluation may use surviving combat power at time limit, but spectator result is who survives.
+
+BATTLEFIELD
+- One terrain map: roads, fields, forest, buildings/ruins, ridges, river/bridge if useful.
+- Terrain affects speed, visibility, cover, and line of sight.
+- Fog of war for bot observation. Spectator can toggle full vision.
+- Deployment zones only; no bases to defend.
+
+TANKS AND COMBAT
+- 10 tanks per side, fictional original designs only.
+- Classes may differ by speed, armor, gun, reload, view range.
+- Hull and turret rotate independently.
+- Projectile travel time, reload, finite ammunition.
+- Armor facing: front strongest, side medium, rear weakest.
+- Armor angling: effective armor increases with impact angle.
+  effective_armor = base_armor / cos(impact_angle)
+- Shell outcomes: ricochet, non-penetration, penetration, overmatch.
+- Shell types later: AP first; APCR, HEAT, HE after training is stable.
+- Damage can disable tracks, turret, gun, engine, or destroy the tank.
+- Friendly fire ON for realism and fire discipline.
+- No health regeneration. Damage is permanent during battle.
+
+BRAIN
+- One shared policy, 20 instances, one per tank.
+- Each tank observes locally; class embedding distinguishes roles.
+- No hidden-enemy cheating. Last known enemy position may be remembered with age.
+- Decision rate: 5 Hz. Simulation: 30 Hz. Viewer render: 60 FPS interpolated.
+- Centralized training, decentralized execution (CTDE).
+- First algorithm candidate: MAPPO. Baselines: rule bot, IPPO, older checkpoints.
+- League self-play against old checkpoints to avoid forgetting and single-opponent exploitation.
+
+OBSERVATION PER TANK
+- Self: position, hull heading, turret heading, speed, damage state, ammo, reload, class.
+- Visible allies/enemies: relative position, heading, class, damage state, distance.
+- Terrain/cover probes, line-of-sight blockers, detection state.
+- Last known enemy positions with age.
+- Coarse team state: alive count, average damage, match time.
+
+ACTION PER TANK
+- Desired movement direction and speed.
+- Turret aim direction.
+- Fire / hold fire.
+- Stance signal: advance, hold, retreat, flank.
+- Pathfinding, collision avoidance, and target leading are rule-based execution layers.
+
+REWARD
+- Dominant: team victory/defeat.
+- Small shaping: damage, disable, kill, spotting, survival, cover/flank position.
+- Penalties: death, friendly fire, wasted shots, exposure without cover, collision, idle.
+- Total shaping stays below victory value to prevent reward hacking.
+
+MENU / SPECTATOR UI
+- Main menu: Watch Battle, Replay, Brain League, Training Stats, Settings.
+- Watch Battle is the gameplay screen: the 10v10 battle runs there, controlled by bot brains.
+- Watch Battle setup: map, seed, Blue brain version, Red brain version, speed.
+- Battle HUD: alive count, match time, minimap, follow tank, pause, speed, full-vision toggle, selected tank stats.
+- Replay: list, play/pause, seek, speed, follow tank, event markers.
+- Brain League: checkpoint Elo/win rate, promotion history, head-to-head.
+- Training Stats: matches, win rate, damage, survival, ricochet/penetration stats.
+- No player-control menu, shop, inventory, or game-mode menu.
+
+LICENSE / ASSET RULE
+- All designs must be original, license-free, and free to use.
+- Fictional tank names, silhouettes, camouflage, maps, sounds, fonts, icons, and UI.
+- No real tank brands/models, no copied game assets, no trademarked names/logos.
+- Prefer self-made assets or CC0 assets with recorded source/license.
+- Code dependencies only permissive licenses such as MIT/Apache-2.0/BSD, recorded in notices.
+
+PERFORMANCE / ZERO-GC RULE
+- Rust simulator hot loop: zero heap allocation per tick after warmup.
+- Fixed-capacity buffers for tanks, projectiles, events, observations, actions.
+- Structure-of-Arrays state, ring buffers, object pools; no per-tick Vec growth.
+- Kotlin viewer: preallocated primitive arrays and snapshot double-buffer; avoid per-frame object creation.
+- ML inference: preallocated input/output tensors; batch 20 tanks.
+- Python is training only, not in Android realtime loop.
+
+TRAINING CURRICULUM
+G0 Deterministic kernel: seed + commands -> same state hash; replay works.
+G1 1v1 open terrain: move, aim, fire, armor angling, ricochet.
+G2 2v2 with cover: flank, focus fire, retreat, friendly-fire discipline.
+G3 5v5 forest/town terrain: formation, spotting, focus fire.
+G4 10v10 full battlefield: deployment, split routes, regroup, survival.
+G5 League self-play vs old checkpoints and rule bot.
+G6 Android spectator viewer: Watch Battle, Replay, Brain League, Training Stats.
+
+OUT OF SCOPE
+- Capture points, score modes, repair pads, respawn, economy, production.
+- Infantry, aircraft, naval units, hero skills, items, levels.
+- Player control, multiplayer, online ranking, shop, inventory.
+- Full realistic ballistics in first version; readable simulation first.
+Tank 10v10 - Programming Languages and Formulas Appendix
+Date: 2026-12-25
+
+LANGUAGES
+- Rust: deterministic simulator, combat math, armor/ricochet, LOS, snapshot, replay hash, ML inference runtime.
+- Kotlin: Android spectator viewer, menu, camera, HUD, replay controls.
+- Python: MAPPO training, league evaluation, statistics, checkpoint registry.
+- GLSL/WGSL: shaders only if custom renderer is used.
+- No C++ in v0.1 unless a native library forces it.
+
+CORE RULE
+- Rust is the only authority for simulation truth.
+- Kotlin never recalculates damage. Python never reimplements combat math.
+- Kotlin renders snapshots. Python calls the Rust simulator.
+
+TIME
+- Simulation tick: 30 Hz. dt = 1/30 s.
+- Brain decision: 5 Hz, every 6 ticks.
+- Viewer render: 60 FPS with interpolation between snapshots.
+- Match time derived from tick: time_s = tick / 30. Never accumulate rounded dt_ms.
+
+DETERMINISM
+- Fixed-point integers for position, heading, speed, HP, damage in authoritative state.
+- Seeded RNG only. No wall clock, no HashMap iteration order, no parallel nondeterminism in sim.
+- State hash every N ticks for replay verification.
+- Same seed + same actions = same hash.
+
+MOVEMENT
+- velocity += acceleration * dt
+- speed = clamp(speed, -reverse_max, forward_max)
+- heading += turn_rate * dt, limited by class turn rate
+- position += forward_vector(heading) * speed * dt
+- Terrain speed factor: road 1.0, field 0.85, forest 0.65, mud/river 0.45, slope reduces acceleration.
+
+TURRET AND FIRING
+- turret_heading moves toward aim_heading at turret_turn_rate.
+- Fire allowed only if reload_timer == 0, ammo > 0, gun not disabled, aim error below threshold.
+- Projectile position integrates each tick; collision tested against tank OBB/circle and terrain blockers.
+- Target leading in execution layer: aim_point = target_pos + target_vel * distance / projectile_speed.
+
+ARMOR ANGLING / RICOCHET
+- impact_angle = angle between projectile direction and armor plate normal.
+- effective_armor = base_armor / cos(impact_angle)
+- Example base 100 mm: 0 deg = 100, 30 deg = 115, 45 deg = 141, 60 deg = 200.
+- penetration_roll = gun_penetration * distance_factor * shell_factor
+- If impact_angle >= ricochet_angle and not overmatch: ricochet, no penetration.
+- Overmatch if shell_caliber >= armor_thickness * overmatch_ratio.
+- If penetration_roll > effective_armor: penetrate.
+- Else: non-penetration, possible track/module splash damage only.
+
+DAMAGE
+- Penetration damage depends on shell type, remaining energy, hit location.
+- Module damage: track, turret ring, gun, engine, ammo rack, crew compartment.
+- Tank destroyed if HP <= 0, ammo rack detonation, or crew incapacitated.
+- Disabled if cannot move and cannot fire.
+- No regeneration.
+
+LINE OF SIGHT / DETECTION
+- LOS ray from observer to target; blocked by buildings, ridges, dense forest.
+- Detection range = base_view_range * target_camouflage * movement_factor * firing_factor.
+- Forest reduces detection; firing reveals position briefly.
+- Last known enemy memory decays with age; it is not live position.
+
+OBSERVATION NORMALIZATION
+- Distances divided by view range or map diagonal.
+- HP, ammo, reload as fractions 0..1.
+- Headings as sin/cos, never raw angle wrap.
+- Relative positions in egocentric frame: forward/right axes of own hull.
+
+REWARD
+- Team win +1, loss -1.
+- Shaping small: +damage, +disable, +kill, +spotting, +survival.
+- Penalties: -death, -friendly fire, -wasted shot, -exposure, -collision.
+- Sum of shaping magnitude < 1 so victory remains dominant.
+
+ZERO-GC IMPLEMENTATION
+- Rust: fixed arrays, Structure-of-Arrays, ring buffers, no allocation per tick after warmup.
+- Kotlin: preallocated FloatArray/IntArray snapshots, double buffer, no per-frame objects.
+- ML: preallocated tensors, batch 20 tanks, decision every 6 ticks.
+- Python training only; never inside Android realtime loop.
+
+FIRST CODE TARGET
+- Rust crate: tank_core with deterministic 1v1/2v2 arena.
+- Tests: movement, turret, reload, LOS, armor angle table, ricochet, replay hash.
+- Then observation/action API for Python MAPPO.
+- Viewer after replay hash is trustworthy.
+Makalah untuk Simulasi Perang Tank / RTS Multi-Agent RL
+Tanggal: 2026-12-25
+
+PRIORITAS BACA
+1. The StarCraft Multi-Agent Challenge (SMAC), 2019
+   https://ifaamas.org/Proceedings/aamas2019/pdfs/p2186.pdf
+   Relevansi: benchmark micromanagement RTS; setiap unit adalah agent dengan observasi lokal.
+
+2. The Surprising Effectiveness of PPO in Cooperative Multi-Agent Games (MAPPO), 2021/2022
+   http://arxiv.org/abs/2103.01955v2
+   Relevansi: MAPPO kuat di SMAC dan testbed multi-agent lain; kandidat algoritma utama.
+
+3. Monotonic Value Function Factorisation for Deep Multi-Agent RL (QMIX), 2020
+   https://arxiv.org/pdf/2003.08839
+   Relevansi: centralized training, decentralized execution; pembanding MAPPO.
+
+4. An Unmanned Tank Combat Game Driven by FPSO-MADDPG Algorithm, 2024
+   https://assets-eu.researchsquare.com/files/rs-3927202/v1_covered_3dc5b851-dcb0-4c63-82e3-4ddb7530dd58.pdf?c=1718988284
+   Relevansi: paling langsung ke tank; reward mempertimbangkan sudut, jarak, damage, dan encirclement.
+
+5. A Multiphase Semistatic Training Method for Swarm Confrontation, 2023
+   https://pubmed.ncbi.nlm.nih.gov/37455769/
+   Relevansi: game 3v3 tank fight di Unity, dilatih dengan MA-POCA; kurikulum strong-vs-weak team.
+
+6. Multi-Agent Deep Reinforcement Learning with Human Strategies
+   https://ar5iv.labs.arxiv.org/html/1806.04562
+   Relevansi: environment Multiple Tank Defence; pelajaran soal reward hacking dan strategi manusia sebagai panduan eksplorasi.
+
+7. MAgent: A Many-Agent Reinforcement Learning Platform, 2018
+   https://arxiv.org/abs/1712.00600
+   Relevansi: platform battle banyak agent, parameter sharing, engine simulasi cepat, self-play.
+
+8. StarCraft Micromanagement with Reinforcement Learning and Curriculum Transfer Learning, 2018
+   https://arxiv.org/abs/1804.00810v1
+   Relevansi: policy sharing antar-unit dan kurikulum dari skenario kecil ke besar.
+
+9. Grandmaster Level in StarCraft II Using Multi-Agent RL (AlphaStar), Nature 2019
+   https://pubmed.ncbi.nlm.nih.gov/31666705/
+   Relevansi: league training dan counter-strategy; inspirasi jangka panjang, bukan titik mulai.
+
+KESIMPULAN AWAL UNTUK PROYEK TANK 10v10
+- Mulai dari micromanagement seperti SMAC, bukan RTS ekonomi penuh.
+- Satu policy bersama untuk semua tank, observasi lokal per tank.
+- Centralized training, decentralized execution.
+- Kandidat algoritma pertama: MAPPO; pembanding: QMIX/IPPO.
+- Kurikulum: 1v1 -> 2v2 -> 5v5 -> 10v10, lalu tambah cover, fog, dan kelas tank. Tanpa capture point atau mode game.
+- Reward harus hati-hati: menang/kalah dominan; shaping kecil untuk damage, posisi flank, dan cover.
+- League/self-play melawan checkpoint lama agar tidak lupa strategi dan tidak eksploitasi satu lawan saja.
+
+SCALE AND MAP DIMENSIONS
+- World unit: 1 unit = 1 meter.
+- Map v0.1: 1,000 x 1,000 m. Deployment zones on opposite edges, initial separation about 800 m.
+- Tank hull: about 7.0 m long, 3.5 m wide, 2.4 m high. Collision radius/OBB based on hull.
+- Grid for terrain/LOS: 5 m cells, 200 x 200 cells. Fine collision uses OBB/circle, not grid only.
+- Speeds: light 16 m/s, medium 13 m/s, heavy 10 m/s, artillery 9 m/s. Reverse 35% of forward.
+- Acceleration: 1.2-2.0 m/s^2 by class. Hull turn: 18-30 deg/s. Turret turn: 24-36 deg/s.
+- View range: 450 m clear, forest detection much shorter, firing reveal radius 600 m.
+- Gun effective range: 900 m. Projectile speed: 800 m/s AP. Reload: light 5 s, medium 7 s, heavy 10 s, artillery 14 s.
+- Match target: 5-8 minutes. At 30 Hz, 9,000-14,400 ticks.
+- Camera: MOBA-like angled view; default visible width about 260 m, zoom range 90-700 m visible width.
+- Minimap: full 1,000 x 1,000 m.
+- Android render: low-poly fictional tanks, instancing for trees/rocks/buildings, no per-frame allocation.
+
+BLINDSPOT AUDIT 2026-12-25
+P0 - Must fix before code:
+1. Stalemate: pure elimination + fog + cover can teach camping/hiding. Need anti-stalemate pressure without game mode: shrinking visibility of idle tanks, spotting exposure over time, ammo/time evaluation, and reward for closing/contact. Decide draw rule.
+2. Projectile tunneling: AP 800 m/s at 30 Hz moves 26.7 m/tick, longer than a 7 m tank. Discrete collision will miss. Use swept segment vs OBB/terrain collision every tick.
+3. Observation encoding undefined: variable allies/enemies/projectiles need fixed slots or entity attention with masks, sorted by distance/threat. Define exact float layout before training.
+4. Team composition/balance undefined: class counts, armor, penetration, HP, ammo, view range table required. Otherwise brain learns balance artifacts.
+5. Disabled/win edge cases: immobilized but can fire, gun disabled but can move, ammo empty, both teams empty ammo, last tanks mutually hidden. Define combat-effective and draw/timeout rules.
+6. Map fairness: deployment, terrain, cover, routes, and spawn visibility must be symmetric or mirrored; otherwise win rate measures map side, not brain.
+7. Pathfinding scope: desired direction alone will wedge tanks on buildings/bridges. Need nav grid, waypoint following, stuck detection, separation, bridge/river rules.
+8. Determinism across devices: fixed-point state is not enough if trig, sqrt, LOS, and collision use platform float. Use integer trig tables / deterministic math and golden replay hashes on ARM and x86.
+9. Training throughput unknown: MAPPO needs many matches. Benchmark ticks/sec and matches/hour before choosing network size/curriculum. Headless must run faster than realtime by large factor.
+10. Credit assignment: shared win reward for 20 tanks is sparse. Need per-tank advantage, damage/spotting attribution, death context, and league evaluation with many seeds.
+
+P1 - Fix before 10v10 training:
+11. Communication: stance signal is vague. Define who receives it, range, delay, vocabulary, and whether enemy can intercept. Start with no learned comms; use ally state only.
+12. Memory: last-known enemy and partial observability need recurrent policy or explicit memory features. Feed-forward alone will forget contacts.
+13. Artillery contradiction: indirect fire vs LOS/fog. Define spotting requirement, dispersion, minimum range, splash, and counterplay, or remove artillery from v0.1.
+14. Armor model gaps: plate slope built into hull, turret vs hull plates, normalization, shell caliber, spaced armor, track shots, weak spots. Effective armor formula alone is too clean.
+15. Friendly fire learning: early bots may kill allies and collapse training. Curriculum should start friendly-fire damage reduced/off, then enable full for realism.
+16. Reward hacking: survival/spotting/cover shaping can teach hiding; damage shaping can teach reckless trades. Cap shaping, audit behavior replays, promote by win rate not reward.
+17. Evaluation variance: one match proves nothing. Promotion needs fixed seed suite, mirrored sides, confidence interval, and behavior checks.
+18. Replay format: seed + actions only works if simulator version, map, class table, and model version are stored. Version every replay.
+19. Android inference runtime: model format, quantization, operator support, license, and latency on Helio G85 must be chosen before training architecture locks.
+20. Viewer engine choice: custom OpenGL/Vulkan vs engine affects license, GC, asset pipeline, and APK size. Decide before menu/UI work.
+
+P2 - Later but do not forget:
+21. Sound design and audio cues for spectator readability.
+22. Colorblind-safe team colors and readable silhouettes at 260 m camera width.
+23. Thermal/battery limits for long spectator sessions.
+24. Asset pipeline for original fictional tanks/maps with license ledger.
+25. Save/resume battle and checkpoint compatibility.
+26. Anti-cheat is irrelevant offline, but model/map version integrity matters for league fairness.
+
+BLINDSPOT FIXES LOCKED 2026-12-25
+1. Anti-stalemate without game mode:
+   - Battle clock 8 minutes. At timeout, winner is side with higher combat power; equal = draw.
+   - Idle/hidden pressure: after 45 s without moving, firing, or spotting contact, tank emits dust/engine signature and detection range against it grows gradually. No capture point, no shrinking zone.
+   - Reward: small contact/closing bonus only when it leads to spotting or firing position; hiding cannot farm reward.
+2. Projectile collision:
+   - Swept segment collision every tick vs tank OBB, terrain blockers, and ground.
+   - Earliest impact time wins. No discrete point-only projectile test.
+3. Observation layout v1:
+   - Fixed slots: self 24, allies 9x12, enemies visible/last-known 10x14, terrain probes 16, global 12 = 300 floats approx, finalized in code constants.
+   - Sort allies/enemies by threat score = distance + firing state + damage state. Empty slots zero + mask.
+   - Include recurrent memory state in policy; last-known enemy age is explicit.
+4. Team composition and balance table v1:
+   - Per side: 3 Light, 4 Medium, 2 Heavy, 1 Artillery.
+   - Light: HP 650, armor F60/S35/R25, pen 110, reload 5 s, speed 16, view 520, ammo 36.
+   - Medium: HP 900, armor F100/S55/R40, pen 150, reload 7 s, speed 13, view 470, ammo 32.
+   - Heavy: HP 1300, armor F160/S80/R55, pen 185, reload 10 s, speed 10, view 430, ammo 26.
+   - Artillery: HP 600, armor F45/S30/R25, pen 170 splash, reload 14 s, speed 9, view 400, ammo 20, min range 180 m, indirect only with ally spot.
+   - Numbers are starting balance, versioned in class table; brain evaluation always records table version.
+5. Combat-effective and edge cases:
+   - Destroyed: HP<=0, ammo detonation, crew incapacitated.
+   - Disabled: cannot move AND cannot fire, or ammo empty AND cannot spot for artillery.
+   - Immobilized but firing = alive. Gun disabled but moving/spotting = alive.
+   - Both sides no ammo: battle ends by combat power, then surviving HP, then draw.
+6. Map fairness:
+   - Mirrored map and deployment. Evaluation swaps sides with same seed suite.
+   - Spawn cannot see enemy spawn. First contact is earned by movement/scouting.
+7. Pathfinding:
+   - 5 m nav grid with terrain cost, bridge/river rules, waypoint following.
+   - Local separation steering, stuck detection after 1.5 s, reverse-and-repath recovery.
+   - Buildings/ruins are blockers; forest is slow + concealment, not blocker.
+8. Determinism:
+   - Integer fixed-point authoritative state, integer trig table, deterministic sqrt/division rules.
+   - Golden replay hash tested on x86 and ARM. Simulator, map, class table, model versions stored in replay header.
+9. Training throughput gate:
+   - Before MAPPO scale-up, benchmark headless ticks/sec, matches/hour, observation build cost, inference batch cost.
+   - If throughput is low, reduce network/decision rate/map complexity before adding features.
+10. Credit assignment:
+    - Per-tank advantage with centralized critic.
+    - Attribution events: damage, disable, kill assist, spotting assist, friendly fire, death context, survival.
+    - Promotion by mirrored seed suite win rate + confidence interval + replay behavior audit, never reward alone.
+11. Communication:
+    - No learned free-form comms in v1. Ally state + stance signal only, instant within team, no enemy intercept.
+    - Learned comms only after 10v10 baseline is stable.
+12. Friendly fire curriculum:
+    - G1-G2 friendly damage 0%, G3 50%, G4 100%. Spectator realism uses 100%.
+13. Reward anti-hacking:
+    - Shaping total < 0.35. Survival bonus only if tank dealt/spotted damage or stayed combat-effective near allies.
+    - Audit replays for hiding, suicide trades, spawn camping, artillery-only play.
+14. Android inference:
+    - Export small quantized model, batch 20, decision 5 Hz.
+    - Runtime chosen by Helio G85 latency + license check before architecture lock.
+15. Viewer engine:
+    - Prefer custom lightweight renderer or permissive-license engine only.
+    - Decision gate before UI polish: APK size, GC, frame time, asset pipeline.
+
+LIGHT TOUCHES
+- Dust trails, track marks, muzzle flash, shell tracer, ricochet spark/sound, burning wreck smoke.
+- Radio-style event feed for spectator: first contact, flank, ricochet, disabled, destroyed. Text generated from events, not gameplay.
+- Follow-cam auto director optional: jumps to first contact, artillery fire, last tanks. Manual camera always overrides.
+- Team colors colorblind-safe; silhouettes readable at default 260 m camera width.
+- Battle names from seed, e.g. Seed 042 - Dust Valley. Cosmetic only.
+- Post-battle report: damage, spotting, ricochets, penetrations, survival, best flank, friendly-fire incidents.
+
+DEEP DESIGN - SIMULATOR MODULES
+- tank_core/state: fixed-point SoA state for 20 tanks, projectiles, events.
+- tank_core/map: terrain grid, cover, LOS blockers, nav grid, mirrored map validation.
+- tank_core/physics: movement, collision separation, swept projectile collision.
+- tank_core/combat: armor plates, angling, ricochet, penetration, module damage.
+- tank_core/sensors: LOS, detection, last-known memory, spotting assists.
+- tank_core/observation: fixed-slot egocentric observation builder, masks, normalization.
+- tank_core/action: action decode, masking, stance, target leading, fire discipline shield.
+- tank_core/replay: seed, versions, action log, event log, state hash checkpoints.
+- tank_core/rule_bot: baseline bot for curriculum and regression tests.
+
+DEEP DESIGN - BRAIN ARCHITECTURE V1
+- Shared recurrent actor: entity encoder for allies/enemies + self/terrain/global encoder + GRU memory.
+- Centralized critic during training sees global state; actor at execution sees local observation only.
+- Action heads: move vector, turret aim vector, fire logit, stance logits.
+- Action masking: fire masked during reload/no ammo/gun disabled; move masked into impassable terrain by execution shield.
+- Class embedding: light/medium/heavy/artillery.
+- Decision every 6 ticks; low-level execution holds intent and avoids collision between decisions.
+- Model size target: small enough for batch-20 Android inference at 5 Hz on Helio G85; exact params set after throughput benchmark.
+
+DEEP DESIGN - TRAINING PIPELINE
+- Rust headless workers generate matches in parallel processes; Python collects trajectories.
+- Curriculum gates require win rate vs rule bot and behavior checks before advancing.
+- League pool: current, previous best, older checkpoints, rule bot, aggressive/defensive variants.
+- Opponent sampling: mostly current/previous best, some old checkpoints to prevent forgetting.
+- Checkpoint registry stores simulator version, map version, class table version, seed suite, metrics, replay samples.
+- Promotion: mirrored sides, fixed seed suite, confidence interval, no reward-only promotion.
+
+DEEP DESIGN - EVALUATION METRICS
+- Win rate, draw rate, battle duration, first contact time, survival by class.
+- Damage dealt/taken, penetrations, ricochets, non-penetrations, friendly fire.
+- Spotting assists, artillery accuracy, flank kills, rear/side shot ratio.
+- Idle time, stuck events, collision events, ammo efficiency, retreat success.
+- Behavior audit: hiding, suicide trade, spawn camp, artillery-only, focus fire quality.
+
+DEEP DESIGN - REPO STRUCTURE PROPOSAL
+- crates/tank_core: Rust simulator.
+- crates/tank_ffi: C ABI for Android/Python bridge.
+- training/: Python MAPPO, league, evaluation, checkpoint registry.
+- android/: Kotlin spectator viewer.
+- assets/: original fictional assets + license ledger.
+- docs/: master spec, balance table, replay format, observation/action contract.
+- tests/: golden replay, armor table, LOS, pathfinding, determinism.
+
+DEEP DESIGN - MILESTONE GATES
+M0 Spec lock: observation/action/class table/map scale frozen for v1.
+M1 Kernel: 1v1 deterministic arena, swept projectile, armor/ricochet tests, replay hash.
+M2 Rule bot 2v2: cover, flank, retreat, friendly-fire discipline.
+M3 Observation/action API + Python random/rule policy loop.
+M4 MAPPO 2v2 beats rule bot on mirrored seed suite.
+M5 5v5 curriculum with spotting/artillery.
+M6 10v10 league self-play and checkpoint promotion.
+M7 Android Watch Battle viewer with replay and stats.
+
+COMPLEMENTARY PAPERS 2026-12-25
+1. UPDeT, 2021 - entity transformer for variable observation/action configurations.
+   https://arxiv.org/pdf/2101.08001
+   Use: entity tokens for allies/enemies; transfer 2v2 -> 5v5 -> 10v10.
+2. Complementary Attention for MARL (CAMA), 2023 - sight-range attention distraction and out-of-sight cooperation.
+   https://prx.oniket.workers.dev/:443/https/proceedings.mlr.press/v202/shao23b/shao23b.pdf
+   Use: do not let wide view range distract policy; compress low-contribution entities.
+3. On Memory Mechanism in MARL - when memory helps under partial observability/communication limits.
+   https://ar5iv.labs.arxiv.org/html/1909.05232
+   Use: GRU memory justified by fog/last-known contact; test memory on/off.
+4. Attention-Based Recurrence for MARL under Stochastic Partial Observability (AERIAL), 2023.
+   https://arxiv.org/pdf/2301.01649
+   Use: critic may use recurrence representations, not only true global state.
+5. Policy Invariance Under Reward Transformations, 1999 - potential-based reward shaping.
+   http://ftp.cs.berkeley.edu/~russell/papers/icml99-shaping.pdf
+   Use: shaping as potential difference where possible to avoid changing optimal policy.
+6. Redistributing Rewards Across Time and Agents for MARL - credit assignment with return equivalence.
+   https://arxiv.org/html/2502.04864
+   Use: later credit assignment upgrade after MAPPO baseline.
+7. Curriculum Learning for Tightly Coupled Multiagent Systems, 2019.
+   https://www.ifaamas.org/Proceedings/aamas2019/pdfs/p2174.pdf
+   Use: scale and coupling curriculum; difference rewards plus curriculum.
+8. Variational Automatic Curriculum Learning, 2021 - task expansion and entity progression.
+   https://ar5iv.labs.arxiv.org/html/2111.04613
+   Use: automatic progression of entity count if manual curriculum stalls.
+9. AlphaStar league / PFSP - diverse league, counter-strategies, prioritized fictitious self-play.
+   https://pubmed.ncbi.nlm.nih.gov/31666705/
+   Use: sample opponents that are challenging but not impossible; keep old checkpoints.
+10. Deterministic lockstep references - same initial state + inputs = same result; fixed-point and hash checkpoints.
+    https://github.com/endel/prediction-multiplayer-research/blob/HEAD/TECHNIQUES/deterministic-lockstep.md
+    Use: replay header, hash checkpoints, desync detection.
+11. Hardware optimization on Android for inference of AI models - quantization and accelerator trade-offs.
+    https://arxiv.org/html/2511.13453
+    Use: benchmark CPU/GPU/NPU and INT8/FP16 on target phone; do not assume delegate speed.
+
+DESIGN UPDATES FROM COMPLEMENTARY PAPERS
+- Observation v2 candidate: entity tokens + masks + GRU memory, not only fixed slots.
+- Attention must be regularized/audited; wide view range can distract policy with trivial entities.
+- Reward shaping should be potential-based where possible; event bonuses remain capped and audited.
+- Curriculum dimensions: team size, map size, cover density, fog strictness, friendly-fire percentage, artillery on/off.
+- League opponent sampling: PFSP-like weighting toward opponents with intermediate win rate.
+- Android inference: benchmark delegate and quantization on Helio G85 before locking model architecture.
+
+TANK-TO-TANK INTERACTIONS
+- Physical: collision, blocking, pushing lighter tanks slowly, no overlap, separation steering.
+- Wrecks remain as cover/obstacles. Burning wreck blocks LOS with smoke for limited time.
+- Fire interaction: friendly fire, crossfire, focus fire, suppression from near misses, ricochet fragments minimal.
+- Sensor interaction: spotting shared to team with delay/age; firing reveals shooter; forest/camo reduces detection.
+- Formation interaction: spacing, line/abreast/column emerge from reward and collision, not hard-coded formations.
+- Support interaction: artillery needs ally spot; light tank scouting increases team information.
+- Damage interaction: track hit immobilizes, turret hit slows rotation, gun hit reduces accuracy/disable, engine hit reduces speed.
+- No towing, repair, resupply, boarding, or crew transfer in v1.
+- Communication v1: stance signal only. No free-form learned language until baseline stable.
+- Morale/crew panic out of scope v1; behavior comes from policy and reward.
+
+NO HARDCODED TACTICS RULE
+- Learned by policy, not hardcoded: advance/retreat/flank/hold, formation, spacing, target selection, focus fire, fire/hold-fire timing, armor angling, cover use, artillery protection, rotation, regroup.
+- Hardcoded only as simulation law and execution safety: movement physics, collision, armor/penetration/ricochet, reload, ammunition, LOS/detection, module damage, basic pathfinding, anti-stuck, illegal-action masking.
+- Rule bot may exist as baseline/opponent and regression test, but it is not the product brain.
+- No scripted tactic such as fixed HP retreat threshold in the learned policy path.

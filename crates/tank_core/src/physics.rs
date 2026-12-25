@@ -1,0 +1,383 @@
+//! Deterministic 30 Hz movement integration, fog-of-war detection, swept projectile resolution, and step.
+
+use crate::action::TankAction;
+use crate::armor::{resolve_hit, ShellOutcome};
+use crate::class_table::spec_for;
+use crate::event::{EventKind, SimEvent};
+use crate::execution::{check_fire_legality, slew_toward};
+use crate::fixed::{angle_diff_brads, atan2_brads, lut_cos_q15, lut_sin_q15, TICK_RATE_HZ};
+use crate::los::{distance_mm, FIRING_REVEAL_RANGE_MM};
+use crate::map::{MapGrid, CELL_SIZE_MM, GRID_H, GRID_W, MAP_HEIGHT_MM, MAP_WIDTH_MM};
+use crate::projectile::{swept_segment_vs_obb, Projectile};
+use crate::state::{WorldState, MAX_PROJECTILES};
+
+pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction]) {
+    state.tick += 1;
+    state.events.clear();
+
+    // 0. Sync LOS cell invalidation & update asymmetric per-team fog-of-war detection
+    update_detection(state, map);
+
+    // 1. Update tanks (movement + separation + fog-safe turret slew + firing)
+    for i in 0..state.active_tanks {
+        state.fired_this_tick[i] = false;
+        if !state.alive[i] || state.disabled[i] {
+            continue;
+        }
+        if state.reload_ticks[i] > 0 {
+            state.reload_ticks[i] -= 1;
+        }
+        let act = actions.get(i).copied().unwrap_or_default();
+        let spec = spec_for(state.class[i]);
+
+        // Movement (physical execution of desired direction & speed magnitude)
+        if !state.track_disabled(i) && act.move_dir < 8 {
+            let desired_world_dir = state.hull_brads[i].wrapping_add((act.move_dir as u16) * 8192);
+            let rel = angle_diff_brads(desired_world_dir, state.hull_brads[i]).abs();
+            let tactical_reverse = act.speed_level == 0 && rel >= 24_576; // 135..225 deg
+
+            let speed_pct = match act.speed_level {
+                0 => 35,
+                1 => 65,
+                _ => 100,
+            };
+            let target_speed = (spec.max_speed_mm_s * speed_pct) / 100;
+
+            if !tactical_reverse {
+                let step_turn = spec.hull_turn_brads_s / TICK_RATE_HZ;
+                state.hull_brads[i] = slew_toward(state.hull_brads[i], desired_world_dir, step_turn);
+            }
+            let signed_speed = if tactical_reverse {
+                -target_speed
+            } else {
+                target_speed
+            };
+            state.speed_mm_s[i] = signed_speed;
+
+            let cos_q15 = lut_cos_q15(state.hull_brads[i]) as i64;
+            let sin_q15 = lut_sin_q15(state.hull_brads[i]) as i64;
+            let vx = (signed_speed as i64 * cos_q15) / 32_768;
+            let vy = (signed_speed as i64 * sin_q15) / 32_768;
+
+            let nx_num = vx + (state.rem_x[i] as i64);
+            let dx = (nx_num / TICK_RATE_HZ as i64) as i32;
+            state.rem_x[i] = (nx_num % TICK_RATE_HZ as i64) as i16;
+
+            let ny_num = vy + (state.rem_y[i] as i64);
+            let dy = (ny_num / TICK_RATE_HZ as i64) as i32;
+            state.rem_y[i] = (ny_num % TICK_RATE_HZ as i64) as i16;
+
+            let cand_x = (state.x_mm[i] + dx).clamp(5_000, MAP_WIDTH_MM - 5_000);
+            let cand_y = (state.y_mm[i] + dy).clamp(5_000, MAP_HEIGHT_MM - 5_000);
+            let gx = (cand_x / CELL_SIZE_MM).clamp(0, (GRID_W - 1) as i32) as usize;
+            let gy = (cand_y / CELL_SIZE_MM).clamp(0, (GRID_H - 1) as i32) as usize;
+            let blocked_by_tank = overlaps_other_tank(state, i, cand_x, cand_y);
+            if !map.is_blocked_cell(gx, gy) && !blocked_by_tank {
+                state.x_mm[i] = cand_x;
+                state.y_mm[i] = cand_y;
+                state.stuck_ticks[i] = 0;
+            } else {
+                state.stuck_ticks[i] = state.stuck_ticks[i].saturating_add(1);
+            }
+        } else {
+            state.speed_mm_s[i] = 0;
+        }
+
+        // Turret slew toward target_slot using ONLY team fog-of-war / last-known memory (no omniscient leak)
+        let my_team = (state.team[i] & 1) as usize;
+        let mut desired_aim = state.turret_brads[i];
+        if act.target_slot < 10 {
+            if let Some(tid) = find_enemy_by_slot(state, state.team[i], act.target_slot) {
+                if state.enemy_known[my_team][tid] {
+                    let tx = state.enemy_last_x_mm[my_team][tid];
+                    let ty = state.enemy_last_y_mm[my_team][tid];
+                    desired_aim = atan2_brads(
+                        (ty - state.y_mm[i]) as i64,
+                        (tx - state.x_mm[i]) as i64,
+                    );
+                }
+            }
+        } else if act.target_slot == 10 {
+            desired_aim = state.hull_brads[i];
+        }
+        let turret_step = spec.turret_turn_brads_s / TICK_RATE_HZ;
+        state.turret_brads[i] = slew_toward(state.turret_brads[i], desired_aim, turret_step);
+
+        // Fire command gated strictly by physical legality (last shell resolves before ammo==0 disable)
+        if act.fire_cmd == 1 {
+            let aim_err = angle_diff_brads(desired_aim, state.turret_brads[i]).abs();
+            if check_fire_legality(state, i, aim_err) == crate::action::FireMaskReason::Legal {
+                if let Some(slot) = state.projectiles.iter().position(|p| !p.active) {
+                    state.projectiles[slot] = Projectile::spawn(
+                        i as u8,
+                        state.team[i],
+                        state.class[i],
+                        state.x_mm[i],
+                        state.y_mm[i],
+                        state.turret_brads[i],
+                    );
+                    state.reload_ticks[i] = spec.reload_ticks;
+                    state.ammo[i] = state.ammo[i].saturating_sub(1);
+                    state.fired_this_tick[i] = true;
+                    apply_firing_reveal(state, map, i);
+                }
+            }
+        }
+    }
+
+    // 2. Advance projectiles & resolve earliest swept collision (terrain vs OBB, 30 Hz tick-accurate)
+    for pi in 0..MAX_PROJECTILES {
+        if !state.projectiles[pi].active {
+            continue;
+        }
+        let (x0, y0, x1, y1) = state.projectiles[pi].advance_tick();
+        let terrain_t = map.swept_segment_first_blocker_t_q15(x0, y0, x1, y1);
+
+        let owner = state.projectiles[pi].owner_id as usize;
+        let mut best: Option<(usize, crate::projectile::SweptHit)> = None;
+        for ti in 0..state.active_tanks {
+            if ti == owner || !state.alive[ti] {
+                continue;
+            }
+            let dspec = spec_for(state.class[ti]);
+            if let Some(hit) = swept_segment_vs_obb(
+                x0,
+                y0,
+                x1,
+                y1,
+                state.x_mm[ti] as i64,
+                state.y_mm[ti] as i64,
+                state.hull_brads[ti],
+                dspec.half_length_mm as i64,
+                dspec.half_width_mm as i64,
+            ) {
+                if best.map_or(true, |(_, b)| hit.t_q15 < b.t_q15) {
+                    best = Some((ti, hit));
+                }
+            }
+        }
+
+        // If terrain blocker is hit before (or at the same t as) any tank OBB, shell stops at terrain.
+        if let Some(tt) = terrain_t {
+            if best.map_or(true, |(_, b)| tt <= b.t_q15) {
+                state.projectiles[pi].active = false;
+                continue;
+            }
+        }
+
+        if let Some((ti, hit)) = best {
+            let p = state.projectiles[pi];
+            state.projectiles[pi].active = false;
+            let aspec = spec_for(p.class);
+            let dspec = spec_for(state.class[ti]);
+            let dist_m =
+                distance_mm(p.origin_x_mm, p.origin_y_mm, state.x_mm[ti], state.y_mm[ti]) / 1_000;
+            // Compute 2D horizontal impact angle relative to exact struck plate outward normal
+            let plate_normal = state.hull_brads[ti].wrapping_add(hit.plate_normal_offset_brads);
+            let incoming_rev = p.heading_brads.wrapping_add(32_768);
+            let mut impact_ang = angle_diff_brads(incoming_rev, plate_normal).abs() as u16;
+            if impact_ang > 16_384 {
+                impact_ang = 32_768u16.saturating_sub(impact_ang).min(16_384);
+            }
+
+            let res = resolve_hit(aspec, dspec, hit.sector, impact_ang, dist_m);
+            state.hp[ti] = (state.hp[ti] - res.hp_damage).max(0);
+            state.track_hp[ti] = (state.track_hp[ti] - res.track_damage).max(0);
+            state.gun_hp[ti] = (state.gun_hp[ti] - res.gun_damage).max(0);
+
+            let ev_kind = match res.outcome {
+                ShellOutcome::Ricochet => EventKind::Ricochet,
+                ShellOutcome::NonPenetration => EventKind::NonPenetration,
+                ShellOutcome::Penetration => {
+                    if hit.sector != crate::armor::HitSector::Front {
+                        EventKind::FlankHit
+                    } else {
+                        EventKind::Penetration
+                    }
+                }
+            };
+            state.events.push(SimEvent {
+                kind: ev_kind,
+                tick: state.tick,
+                actor_id: p.owner_id,
+                target_id: ti as u8,
+                value: res.hp_damage,
+            });
+            if state.hp[ti] <= 0 {
+                state.alive[ti] = false;
+                state.events.push(SimEvent {
+                    kind: EventKind::TankDestroyed,
+                    tick: state.tick,
+                    actor_id: p.owner_id,
+                    target_id: ti as u8,
+                    value: 0,
+                });
+            } else if state.track_disabled(ti) && state.gun_disabled(ti) {
+                state.disabled[ti] = true;
+                state.hp[ti] = 0;
+                state.events.push(SimEvent {
+                    kind: EventKind::ModuleDisabled,
+                    tick: state.tick,
+                    actor_id: p.owner_id,
+                    target_id: ti as u8,
+                    value: 0,
+                });
+            }
+        }
+    }
+
+    // 3. Deferred ammo==0 disable: only after all in-flight projectiles from that tank resolve
+    for i in 0..state.active_tanks {
+        if state.alive[i] && !state.disabled[i] && state.ammo[i] == 0 {
+            let has_in_flight = state
+                .projectiles
+                .iter()
+                .any(|p| p.active && p.owner_id == i as u8);
+            if !has_in_flight {
+                state.disabled[i] = true;
+                state.hp[i] = 0;
+                state.events.push(SimEvent {
+                    kind: EventKind::ModuleDisabled,
+                    tick: state.tick,
+                    actor_id: i as u8,
+                    target_id: i as u8,
+                    value: 0,
+                });
+            }
+        }
+    }
+}
+
+fn update_detection(state: &mut WorldState, map: &MapGrid) {
+    let n = state.active_tanks;
+    state.los.sync_tank_cells(n, &state.x_mm, &state.y_mm);
+    let force_geom = (state.tick % 6) == 1;
+
+    for team in 0..2usize {
+        for e in 0..n {
+            if state.team[e] as usize == team {
+                continue;
+            }
+            if !state.alive[e] {
+                state.enemy_visible[team][e] = false;
+                continue;
+            }
+            let mut spotted = false;
+            for o in 0..n {
+                if state.team[o] as usize != team || !state.alive[o] || state.disabled[o] {
+                    continue;
+                }
+                let dist = distance_mm(state.x_mm[o], state.y_mm[o], state.x_mm[e], state.y_mm[e]);
+                let ospec = spec_for(state.class[o]);
+                let view_mm = ospec.view_range_mm as i64;
+                if state.fired_this_tick[e] && dist <= FIRING_REVEAL_RANGE_MM {
+                    if state.los.query_or_update(
+                        map,
+                        o,
+                        state.x_mm[o],
+                        state.y_mm[o],
+                        e,
+                        state.x_mm[e],
+                        state.y_mm[e],
+                        true,
+                    ) {
+                        spotted = true;
+                        break;
+                    }
+                }
+                if dist <= view_mm {
+                    if state.los.query_or_update(
+                        map,
+                        o,
+                        state.x_mm[o],
+                        state.y_mm[o],
+                        e,
+                        state.x_mm[e],
+                        state.y_mm[e],
+                        force_geom,
+                    ) {
+                        spotted = true;
+                        break;
+                    }
+                }
+            }
+            if spotted {
+                state.enemy_visible[team][e] = true;
+                state.enemy_known[team][e] = true;
+                state.enemy_last_x_mm[team][e] = state.x_mm[e];
+                state.enemy_last_y_mm[team][e] = state.y_mm[e];
+                state.enemy_memory_age[team][e] = 0;
+            } else {
+                state.enemy_visible[team][e] = false;
+                if state.enemy_known[team][e] {
+                    state.enemy_memory_age[team][e] =
+                        state.enemy_memory_age[team][e].saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn overlaps_other_tank(state: &WorldState, idx: usize, cand_x: i32, cand_y: i32) -> bool {
+    let r_self = spec_for(state.class[idx]).separation_radius_mm as i64;
+    for j in 0..state.active_tanks {
+        if j == idx || !state.alive[j] {
+            continue;
+        }
+        let min_dist = r_self + spec_for(state.class[j]).separation_radius_mm as i64;
+        let dx = (cand_x as i64) - (state.x_mm[j] as i64);
+        let dy = (cand_y as i64) - (state.y_mm[j] as i64);
+        if dx * dx + dy * dy < min_dist * min_dist {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_enemy_by_slot(state: &WorldState, my_team: u8, slot: u8) -> Option<usize> {
+    let mut seen = 0u8;
+    for i in 0..state.active_tanks {
+        if state.team[i] != my_team {
+            if seen == slot {
+                return if state.alive[i] { Some(i) } else { None };
+            }
+            seen += 1;
+        }
+    }
+    None
+}
+
+fn apply_firing_reveal(state: &mut WorldState, map: &MapGrid, shooter: usize) {
+    let shooter_team = (state.team[shooter] & 1) as usize;
+    let enemy_team = 1 - shooter_team;
+    for o in 0..state.active_tanks {
+        if (state.team[o] & 1) as usize != enemy_team || !state.alive[o] || state.disabled[o] {
+            continue;
+        }
+        let dist = distance_mm(
+            state.x_mm[o],
+            state.y_mm[o],
+            state.x_mm[shooter],
+            state.y_mm[shooter],
+        );
+        if dist <= FIRING_REVEAL_RANGE_MM
+            && state.los.query_or_update(
+                map,
+                o,
+                state.x_mm[o],
+                state.y_mm[o],
+                shooter,
+                state.x_mm[shooter],
+                state.y_mm[shooter],
+                true,
+            )
+        {
+            state.enemy_visible[enemy_team][shooter] = true;
+            state.enemy_known[enemy_team][shooter] = true;
+            state.enemy_last_x_mm[enemy_team][shooter] = state.x_mm[shooter];
+            state.enemy_last_y_mm[enemy_team][shooter] = state.y_mm[shooter];
+            state.enemy_memory_age[enemy_team][shooter] = 0;
+            break;
+        }
+    }
+}

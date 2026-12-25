@@ -1,0 +1,145 @@
+BLUEPRINT v1.2 — WORKFLOW & FORMULA LOCK (LOCKED M0 SNAPSHOT)
+Project: Tankvex (Tank 10v10 Pure Simulation)
+Date: 2026-12-25
+Status: LOCKED M0 SNAPSHOT (Single-Source-of-Truth; Gemini + Muse Audit & Lock Addendum Merged under Yolo Full Authority)
+Grounded On: Blueprint v1.1 LOCKED + Tank Blueprint Conversation (09:19 - 10:07 WIB)
+
+================================================================================
+DECISIONS LOCKED FOR EXECUTION
+================================================================================
+1. Repository/project name: Tankvex. Crate names: tank_core, tank_ffi. Android app name: Tankvex Spectator.
+2. Penetration variance: 0% deterministic through M4. Seeded +/-5% only as M5+ experiment if replay audit shows frontal duels too rigid.
+3. Android inference runtime: benchmark pure-Rust tract first on real M3 model; fallback ONNX Runtime Mobile if batch-20 > 5 ms on Helio G85 class or GRU/attention ops unstable.
+4. Training compute: Kaggle GPU T4 x2 primary for M4-M6; Colab T4 fallback; local/CI CPU for M1-M3 unit, determinism, throughput gates.
+5. Balance/frontal design: approve Blueprint v1.1 matrices. Light/Medium must flank heavier frontal armor; Heavy vs Heavy frontal penetration only d <= 126 m near 0 deg. Intentional flank/brawl design.
+6. Working Drive folder: Game Blue Print (no rename, no move). Repo Tankvex starts as M1 package in Drive/local workspace until GitHub repo is verified.
+
+================================================================================
+WORKFLOW M0-M7
+================================================================================
+M0 Spec Lock
+- Input: Blueprint v1.1, Master Spec v0.3, 5 locked decisions, 10:05 WIB Lock Addendum.
+- Output: frozen .txt snapshots in Game Blue Print: Blueprint v1.1 LOCKED.txt, Master Spec v0.4 LOCKED.txt, Blueprint v1.2 Workflow and Formula Lock LOCKED.txt, SHA256SUMS.txt.
+- Gate: zero P0 audit issue open; single-source-of-truth formulas verified.
+- Stop: if Yolo overrides a locked decision, bump snapshot version; never silently edit locked text.
+
+M1 Kernel
+- Input: locked formula table below + Tankvex M1 Contract.txt.
+- Output: crates/tank_core deterministic 1v1 arena, OBB swept collision, armor/pen/TTK unit tests, LOS tests, deterministic Map v1 JSON loader + validator (180-deg rotational symmetry, spawn LOS, nav connectivity, corridor >= 10 m, cover density, flank route existence), EventRing interest events, replay hash.
+- Gate: x86_64 and arm64-v8a golden replay hash match; throughput benchmark logged with CPU/compiler/scenario metadata.
+- Stop: any nondeterminism, i32 overflow, projectile tunneling, or hash mismatch blocks M2.
+
+M2 Rule Bot 2v2
+- Input: M1 kernel.
+- Output: 2v2 cover arena, parametric Map v1 variants from template, 4 lightweight rule_bot personalities (Brawler, Flanker, Defensive, Sniper/Overwatch), class-balance stress matrix.
+- Gate: all 4 rule_bot personalities complete matches without stuck/idle collapse; frontal/flank matrix matches Blueprint v1.1.
+- Stop: if Light/Medium cannot threaten heavier classes via flank in rule-bot matrix, rebalance before MAPPO.
+
+M3 RL Bridge
+- Input: M2 simulator and rule_bot mini-gauntlet.
+- Output: tank_ffi, stable-ID entity observation, multi-discrete action API, set-based Centralized Critic architecture (dynamic 1..20 tanks), Python rollout loop, Android latency benchmark on exported dummy/M3 model.
+- Gate: obs dimensions self24/ally15/enemy17/global7; action mask reasons logged; FFI rollout throughput measured separately from pure Rust.
+- Stop: observation leak, target-slot jitter, or FFI overhead dominating rollout blocks M4.
+
+M4 MAPPO 2v2
+- Input: M3 bridge, Kaggle compute.
+- Output: MAPPO checkpoint beating 4-personality rule_bot mini-gauntlet across homogeneous and heterogeneous 2v2 compositions (Light+Heavy, Medium+Light) with per-class tactical metrics.
+- Gate: >= 65% aggregate win rate, Wilson 95% lower bound > 55%, >= 40% win rate floor vs EACH rule_bot personality, 50-seed mirrored suite = 100 games, behavior replay audit clean (both wins and losses).
+- Stop: fire paralysis, camping, suicide rush, disabled-by-ammo exploit, role collapse, or reward hacking blocks promotion.
+
+M5 5v5 + Artillery
+- Input: M4 checkpoint and league pool.
+- Output: 5v5 forest/town + multi-map training, artillery HE splash formula locked before training, spotting curriculum, critic warmup (actor frozen) + temporary actor LR drop on 2v2 -> 5v5 transition.
+- Gate: beats 5v5 rule_bot mirrored suite; artillery not dominant; spotting assist auditable.
+- Stop: artillery-only meta or indirect fire ignoring LOS/fog blocks M6.
+
+M6 10v10 League
+- Input: M5 checkpoint pool.
+- Output: full 10v10 PFSP league (diverse personalities + old checkpoints retained), versioned checkpoint registry (sim_ver, map_ver, class_table_ver, rule_bot_personality_ver, seed_suite_ver, critic_ver, obs_schema_ver), Elo/OpenSkill promotion, Spectator Drama Metrics (first contact time, shots/min, ricochet count, flank kill count, combat power lead changes, match duration distribution), replay audit of losses, critic warmup on 5v5 -> 10v10 transition.
+- Gate: mirrored seed suite, draw rate < 15%, friendly fire < 2% team damage, idle/camping < 20%.
+- Stop: policy forgetting, attention distraction, or throughput collapse blocks spectator lock.
+
+M7 Android Spectator
+- Input: M6 brain checkpoint and replay format.
+- Output: Tankvex Spectator (Watch Battle, Replay, Brain League, Training Stats, Settings). Stage 1 tactical 2D/2.5D, Stage 2 MOBA angled camera. Auto-Director Camera computed read-only in Kotlin from RenderSnapshot + Rust EventRing interest events (smooth hysteresis, default visible width ~260 m, full Yolo manual override).
+- Gate: Helio G85/4 GB class 60 FPS viewer, batch-20 inference < 5 ms at 5 Hz, zero-GC hot path, APK target < 5 MB Stage 1.
+- Stop: GC stutter, thermal throttling, or inference latency > budget blocks release.
+
+================================================================================
+FORMULA LOCK FOR M1 (SINGLE-SOURCE-OF-TRUTH, i64, ZERO FLOAT)
+================================================================================
+Armor & Ricochet:
+- RICOCHET_BRADS: u16 = 12743  // 70 deg in 16-bit Brads
+- COS_MIN_Q15: i32 = 11207     // cos(70 deg) in Q15
+- auto_no_ricochet = shell_caliber_mm >= base_armor_mm * 3
+- if !auto_no_ricochet && impact_angle_brads >= RICOCHET_BRADS: Ricochet
+- cos_q15 = max(lut_cos(impact_angle_brads), COS_MIN_Q15)
+- effective_armor_mm = (base_armor_mm * slope_pct * 32768) / (100 * cos_q15), i64 intermediate, truncation toward zero
+
+Penetration (Premature-Floor-Free i64 Comparison):
+- d = clamp(distance_m, 100, 900)
+- pen_x800 = pen_100 * 800 - (pen_100 - pen_900) * (d - 100), i64
+- penetration iff pen_x800 > effective_armor_mm * 800
+- Verified vectors:
+  * Heavy vs Heavy frontal: 148000 - 30 * (d - 100) > 147200 -> penetration iff d <= 126 m.
+  * Light vs Medium frontal at 100 m: 88000 > 88000 -> false (non-penetration).
+  * Heavy vs Heavy frontal at 300 m: 142000 > 147200 -> false (non-penetration).
+
+Damage & Deterministic Module Disable v0.1:
+- alpha_damage fixed per class in v0.1; no RNG module damage until M6.
+- track_hp = 200, gun_hp = 200.
+- Side plate hit reduces track_hp by (alpha_damage * 50) / 100.
+- Front plate penetration reduces gun_hp by (alpha_damage * 35) / 100.
+- Module disabled when module_hp <= 0.
+
+Movement:
+- tank pos: i32 mm + i16 rational remainder (denominator 30) per axis.
+- projectile pos: i64 micrometer + remainder; AP shell 800 m/s = 26,666,666 um/tick + 20/30 um remainder.
+- heading: u16 Brads; hull/turret slew rational accumulator.
+
+LOS / Detection:
+- LOS geometry symmetric cache 5 Hz, cell-crossing invalidation.
+- detection asymmetric per observer; firing reveal 600 m tick-accurate; last-known age in ticks.
+
+Reward:
+- elimination +1/-1; timeout +0.6/-0.6; HP shaping w=0.20; friendly-fire safety cap -0.15; total non-terminal <= 0.35.
+
+Surviving Combat Power (Timeout Verdict — Pure i64, Zero Float):
+- class_weight_x10: Light=10, Medium=14, Heavy=20, Artillery=12
+- ammo_num = 4 + min(ammo_remaining, 4)
+- tank_power = (class_weight_x10 * hp_remaining * ammo_num * 1000) / (hp_max * 8), i64 intermediate, truncation toward zero
+- verdict deterministic across ARM/x86.
+
+Map v1 Format & Topology Lock:
+- Format: Deterministic JSON in M1 (grid 200x200, cell_size_mm=5000, obstacle/spawn/cover in integer mm, 180-deg rotational symmetry metadata, map_id, map_version, content hash), shared across Rust, Python validator, and Android viewer.
+- Macro Topology: 1000x1000 m, 180-deg rotational symmetry, 3 corridors (Ridge/Heavy lane with flank blind spot, Forest/Ruins close lane with exposed exits, Open Valley high-risk center).
+
+Centralized Critic & Auto-Director Lock:
+- Critic (M3+): Set-based entity encoder + masked pooling/attention (dynamic 1..20 tanks) + global token; critic warmup (actor frozen) + temporary actor LR drop at 2v2 -> 5v5 -> 10v10 transitions.
+- Auto-Director (M1/M7): Rust EventRing emits deterministic interest events; Kotlin viewer computes read-only camera policy + smooth hysteresis (default visible width ~260 m, full Yolo override). Kernel knows nothing about camera/UI.
+
+================================================================================
+TEST VECTORS BEFORE TRAINING
+================================================================================
+- Light pen 110 vs Medium frontal effective 110 at 100 m: 88000 > 88000 = false (non-penetration).
+- Heavy pen 185 vs Heavy frontal effective 184 at 100 m..126 m: penetration; at 127 m..900 m: non-penetration.
+- Impact angle >= 12743 Brads (70 deg): ricochet unless overmatch (caliber >= 3 * base_armor).
+- Medium vs Light TTK: 3 penetrating hits, kill t=14 s.
+- Heavy vs Heavy side/rear TTK: 4 penetrating hits, kill t=30 s.
+- AP shell swept segment vs Light OBB 6,200 mm: no tunneling at 30 Hz.
+- Same seed + action log: same FNV-1a hash every 30 ticks x86_64/arm64-v8a.
+- Observation: unseen enemy mask=0; stale memory visible_now=0, memory_age>0.
+- Action: stable enemy_id meaning unchanged when threat_score changes; fire mask reasons logged.
+
+================================================================================
+BENCHMARK LOGGING TEMPLATE
+================================================================================
+date_wib, git_commit, blueprint_version, cpu_model, cores, ram_gb, os, rustc_version, build_profile, lto, target_arch, map_id, team_size, policy_type, los_mode, obs_included, ticks, seconds, ticks_per_sec, obs_build_us, ffi_overhead_us, inference_batch20_ms, notes
+
+================================================================================
+OPEN RISKS TRACKED
+================================================================================
+- Benchmark native CPU numbers are not comparable without metadata.
+- Disabled-by-ammo accounting must be behavior-audited.
+- Artillery HE splash formula is M5 deliverable, not M1 scope.
+- Pointer-head and stance signal remain deferred until replay audit justifies them.
