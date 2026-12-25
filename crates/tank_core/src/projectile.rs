@@ -6,7 +6,7 @@ use crate::fixed::{lut_cos_q15, lut_sin_q15, TICK_RATE_HZ};
 
 pub const AP_SHELL_SPEED_UM_PER_S: i64 = 800_000_000; // 800 m/s in micrometers/s
 pub const AP_SHELL_STEP_UM: i64 = AP_SHELL_SPEED_UM_PER_S / (TICK_RATE_HZ as i64); // 26_666_666
-pub const AP_SHELL_REM_UM: i64 = AP_SHELL_SPEED_UM_PER_S % (TICK_RATE_HZ as i64);  // 20 / 30
+pub const AP_SHELL_REM_UM: i64 = AP_SHELL_SPEED_UM_PER_S % (TICK_RATE_HZ as i64); // 20 / 30
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Projectile {

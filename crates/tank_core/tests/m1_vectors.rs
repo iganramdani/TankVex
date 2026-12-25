@@ -24,15 +24,33 @@ fn test_armor_and_pen_x800_vectors() {
 
     // Heavy vs Heavy frontal: pen at 100 m & 126 m, non-pen at 127 m & 300 m
     assert_eq!(compute_pen_x800(heavy, 100), 148_000);
-    assert_eq!(resolve_hit(heavy, heavy, HitSector::Front, 0, 100).outcome, ShellOutcome::Penetration);
-    assert_eq!(resolve_hit(heavy, heavy, HitSector::Front, 0, 126).outcome, ShellOutcome::Penetration);
-    assert_eq!(resolve_hit(heavy, heavy, HitSector::Front, 0, 127).outcome, ShellOutcome::NonPenetration);
-    assert_eq!(resolve_hit(heavy, heavy, HitSector::Front, 0, 300).outcome, ShellOutcome::NonPenetration);
+    assert_eq!(
+        resolve_hit(heavy, heavy, HitSector::Front, 0, 100).outcome,
+        ShellOutcome::Penetration
+    );
+    assert_eq!(
+        resolve_hit(heavy, heavy, HitSector::Front, 0, 126).outcome,
+        ShellOutcome::Penetration
+    );
+    assert_eq!(
+        resolve_hit(heavy, heavy, HitSector::Front, 0, 127).outcome,
+        ShellOutcome::NonPenetration
+    );
+    assert_eq!(
+        resolve_hit(heavy, heavy, HitSector::Front, 0, 300).outcome,
+        ShellOutcome::NonPenetration
+    );
 
     // Ricochet at >= RICOCHET_BRADS (70 deg) unless overmatch (caliber >= 3 * base_armor)
-    assert_eq!(resolve_hit(heavy, heavy, HitSector::Front, RICOCHET_BRADS, 100).outcome, ShellOutcome::Ricochet);
+    assert_eq!(
+        resolve_hit(heavy, heavy, HitSector::Front, RICOCHET_BRADS, 100).outcome,
+        ShellOutcome::Ricochet
+    );
     // Heavy 120 mm vs Light rear 25 mm -> 120 >= 75 overmatch -> NO ricochet at 70 deg!
-    assert_eq!(resolve_hit(heavy, light, HitSector::Rear, RICOCHET_BRADS, 100).outcome, ShellOutcome::Penetration);
+    assert_eq!(
+        resolve_hit(heavy, light, HitSector::Rear, RICOCHET_BRADS, 100).outcome,
+        ShellOutcome::Penetration
+    );
 }
 
 #[test]
@@ -57,7 +75,7 @@ fn test_swept_projectile_no_tunneling_vs_light_obb() {
     let light = spec_for(TankClass::Light);
     let mut p = Projectile::spawn(0, 0, TankClass::Medium, 100_000, 100_000, 0);
     let (x0, y0, x1, y1) = p.advance_tick(); // ~26,666 mm step
-    // Place Light tank (6,200 mm long) right in the middle of the 26.6 m tick step
+                                             // Place Light tank (6,200 mm long) right in the middle of the 26.6 m tick step
     let hit = swept_segment_vs_obb(
         x0,
         y0,
@@ -95,8 +113,18 @@ fn test_map_v1_and_determinism_hash() {
         s.spawn_tank(0, TankClass::Heavy, 450_000, 200_000, 16_384);
         s.spawn_tank(1, TankClass::Heavy, 450_000, 320_000, 49_152);
         let acts = [
-            TankAction { move_dir: 0, speed_level: 1, target_slot: 0, fire_cmd: 1 },
-            TankAction { move_dir: 0, speed_level: 1, target_slot: 0, fire_cmd: 1 },
+            TankAction {
+                move_dir: 0,
+                speed_level: 1,
+                target_slot: 0,
+                fire_cmd: 1,
+            },
+            TankAction {
+                move_dir: 0,
+                speed_level: 1,
+                target_slot: 0,
+                fire_cmd: 1,
+            },
         ];
         for _ in 0..300 {
             step_world(&mut s, &map, &acts);
@@ -105,7 +133,11 @@ fn test_map_v1_and_determinism_hash() {
         s.state_hash()
     };
 
-    assert_eq!(run(), run(), "Determinism hash mismatch across identical runs");
+    assert_eq!(
+        run(),
+        run(),
+        "Determinism hash mismatch across identical runs"
+    );
 }
 
 #[test]
@@ -118,14 +150,30 @@ fn test_p0_1_fog_of_war_no_omniscient_turret_aim() {
     s.spawn_tank(1, TankClass::Medium, 450_000, 900_000, 32_768);
     let initial_turret = s.turret_brads[0];
     let acts = [
-        TankAction { move_dir: 8, speed_level: 0, target_slot: 0, fire_cmd: 0 },
-        TankAction { move_dir: 8, speed_level: 0, target_slot: 0, fire_cmd: 0 },
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 0,
+            fire_cmd: 0,
+        },
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 0,
+            fire_cmd: 0,
+        },
     ];
     for _ in 0..10 {
         step_world(&mut s, &map, &acts);
     }
-    assert!(!s.enemy_known[0][1], "Unseen enemy behind central_ruin must stay unknown");
-    assert_eq!(s.turret_brads[0], initial_turret, "Turret leaked omniscient enemy angle!");
+    assert!(
+        !s.enemy_known[0][1],
+        "Unseen enemy behind central_ruin must stay unknown"
+    );
+    assert_eq!(
+        s.turret_brads[0], initial_turret,
+        "Turret leaked omniscient enemy angle!"
+    );
 }
 
 #[test]
@@ -134,7 +182,10 @@ fn test_p0_2_projectile_swept_terrain_no_tunneling() {
     let map = MapGrid::from_json_str(map_raw).unwrap();
     // central_ruin spans x=435_000..565_000, y=470_000..530_000 (60m thick); test thin 5m blocker segment
     let t = map.swept_segment_first_blocker_t_q15(450_000, 465_000, 450_000, 491_000);
-    assert!(t.is_some(), "Swept terrain raycast must catch blocker along 26 m step");
+    assert!(
+        t.is_some(),
+        "Swept terrain raycast must catch blocker along 26 m step"
+    );
 }
 
 #[test]
@@ -142,15 +193,29 @@ fn test_p0_3_left_and_right_side_plate_normals_symmetric() {
     let heavy = spec_for(TankClass::Heavy);
     // Tank facing +X (hull_brads = 0): +Y is left side (+16384), -Y is right side (+49152)
     let hit_left = swept_segment_vs_obb(
-        0, 20_000, 0, 0,
-        0, 0, 0,
-        heavy.half_length_mm as i64, heavy.half_width_mm as i64,
-    ).expect("must hit +Y side");
+        0,
+        20_000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        heavy.half_length_mm as i64,
+        heavy.half_width_mm as i64,
+    )
+    .expect("must hit +Y side");
     let hit_right = swept_segment_vs_obb(
-        0, -20_000, 0, 0,
-        0, 0, 0,
-        heavy.half_length_mm as i64, heavy.half_width_mm as i64,
-    ).expect("must hit -Y side");
+        0,
+        -20_000,
+        0,
+        0,
+        0,
+        0,
+        0,
+        heavy.half_length_mm as i64,
+        heavy.half_width_mm as i64,
+    )
+    .expect("must hit -Y side");
     assert_eq!(hit_left.sector, HitSector::Side);
     assert_eq!(hit_right.sector, HitSector::Side);
     assert_eq!(hit_left.plate_normal_offset_brads, 16_384);
@@ -164,9 +229,12 @@ fn test_p0_4_los_cache_pair_invalidation_no_cross_corruption() {
     let mut cache = tank_core::los::LosCache::default();
     let mut xs = [0i32; 20];
     let mut ys = [0i32; 20];
-    xs[0] = 450_000; ys[0] = 400_000; // south of central_ruin
-    xs[1] = 450_000; ys[1] = 600_000; // north of central_ruin (blocked)
-    xs[2] = 450_000; ys[2] = 410_000; // clear to tank 0
+    xs[0] = 450_000;
+    ys[0] = 400_000; // south of central_ruin
+    xs[1] = 450_000;
+    ys[1] = 600_000; // north of central_ruin (blocked)
+    xs[2] = 450_000;
+    ys[2] = 410_000; // clear to tank 0
     cache.sync_tank_cells(3, &xs, &ys);
     assert!(!cache.query_or_update(&map, 0, xs[0], ys[0], 1, xs[1], ys[1], false));
     assert!(cache.query_or_update(&map, 0, xs[0], ys[0], 2, xs[2], ys[2], false));
@@ -190,17 +258,36 @@ fn test_p0_5_last_shell_resolves_before_ammo_zero_disable() {
     s.spawn_tank(1, TankClass::Light, 380_000, 300_000, 32_768);
     s.ammo[0] = 1;
     let acts = [
-        TankAction { move_dir: 8, speed_level: 0, target_slot: 0, fire_cmd: 1 },
-        TankAction { move_dir: 8, speed_level: 0, target_slot: 11, fire_cmd: 0 },
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 0,
+            fire_cmd: 1,
+        },
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 11,
+            fire_cmd: 0,
+        },
     ];
     step_world(&mut s, &map, &acts);
     assert_eq!(s.ammo[0], 0);
-    assert!(!s.disabled[0], "Tank must stay active while its last shell is still in flight!");
+    assert!(
+        !s.disabled[0],
+        "Tank must stay active while its last shell is still in flight!"
+    );
     for _ in 0..10 {
         step_world(&mut s, &map, &acts);
     }
-    assert!(s.disabled[0], "Tank must become disabled once ammo==0 and last shell resolved");
-    assert!(s.hp[1] < spec_for(TankClass::Light).hp_max, "Last shell must have hit target!");
+    assert!(
+        s.disabled[0],
+        "Tank must become disabled once ammo==0 and last shell resolved"
+    );
+    assert!(
+        s.hp[1] < spec_for(TankClass::Light).hp_max,
+        "Last shell must have hit target!"
+    );
 }
 
 #[test]
@@ -217,7 +304,10 @@ fn test_m1_1_observation_zero_leak_and_stale_memory() {
     let mut obs = TankObservation::default();
     build_observation(&s, &map, 0, 1.0, 0.0, &mut obs);
     assert_eq!(obs.enemy_mask[0], 0, "Unseen enemy must have mask=0");
-    assert!(obs.enemy_tokens[0].iter().all(|&v| v == 0.0), "Unseen enemy token must be zero");
+    assert!(
+        obs.enemy_tokens[0].iter().all(|&v| v == 0.0),
+        "Unseen enemy token must be zero"
+    );
     assert_eq!(obs.global_vec[2], 0.0, "No unseen eliminations leaked");
 
     // Simulate stale memory (enemy known but currently not visible)
@@ -228,24 +318,45 @@ fn test_m1_1_observation_zero_leak_and_stale_memory() {
     s.enemy_memory_age[0][1] = 60;
     build_observation(&s, &map, 0, 1.0, 0.0, &mut obs);
     assert_eq!(obs.enemy_mask[0], 1, "Known enemy must have mask=1");
-    assert_eq!(obs.enemy_tokens[0][3], 0.0, "visible_now must be 0.0 for stale memory");
-    assert!(obs.enemy_tokens[0][4] > 0.0, "memory_age must be > 0 for stale memory");
-    assert_eq!(obs.enemy_tokens[0][5], 0.0, "Stale memory must not leak live enemy HP");
+    assert_eq!(
+        obs.enemy_tokens[0][3], 0.0,
+        "visible_now must be 0.0 for stale memory"
+    );
+    assert!(
+        obs.enemy_tokens[0][4] > 0.0,
+        "memory_age must be > 0 for stale memory"
+    );
+    assert_eq!(
+        obs.enemy_tokens[0][5], 0.0,
+        "Stale memory must not leak live enemy HP"
+    );
 
     // P1 regression: enemy dies/disables out of LOS -> stale memory must NOT leak live alive/disabled
     s.alive[1] = false;
     s.disabled[1] = true;
     build_observation(&s, &map, 0, 1.0, 0.0, &mut obs);
-    assert_eq!(obs.enemy_tokens[0][10], 1.0, "Stale enemy must still read last-known alive=1.0");
-    assert_eq!(obs.enemy_tokens[0][11], 0.0, "Stale enemy must still read last-known disabled=0.0");
-    assert_eq!(obs.global_vec[2], 0.0, "Out-of-LOS kill must not leak into known_elim_enemies");
+    assert_eq!(
+        obs.enemy_tokens[0][10], 1.0,
+        "Stale enemy must still read last-known alive=1.0"
+    );
+    assert_eq!(
+        obs.enemy_tokens[0][11], 0.0,
+        "Stale enemy must still read last-known disabled=0.0"
+    );
+    assert_eq!(
+        obs.global_vec[2], 0.0,
+        "Out-of-LOS kill must not leak into known_elim_enemies"
+    );
     let bot_act = tank_core::rule_bot::decide_action(
         &s,
         &map,
         0,
         tank_core::rule_bot::RuleBotPersonality::Brawler,
     );
-    assert_eq!(bot_act.target_slot, 0, "RuleBot must not read live alive/disabled on stale enemy");
+    assert_eq!(
+        bot_act.target_slot, 0,
+        "RuleBot must not read live alive/disabled on stale enemy"
+    );
 }
 
 #[test]

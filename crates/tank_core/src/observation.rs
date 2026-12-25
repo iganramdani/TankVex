@@ -191,7 +191,8 @@ pub fn build_observation(
             enemies_total += 1;
             let known = state.enemy_known[my_team][i];
             let visible = state.enemy_visible[my_team][i];
-            if known && (!state.enemy_last_alive[my_team][i] || state.enemy_last_disabled[my_team][i])
+            if known
+                && (!state.enemy_last_alive[my_team][i] || state.enemy_last_disabled[my_team][i])
             {
                 known_elim_enemies += 1;
             }

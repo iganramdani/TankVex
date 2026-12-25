@@ -81,7 +81,11 @@ impl MapGrid {
                 let rx = MAP_WIDTH_MM - (r.x_mm + r.w_mm);
                 let ry = MAP_HEIGHT_MM - (r.y_mm + r.h_mm);
                 let found = list.iter().any(|o| {
-                    o.x_mm == rx && o.y_mm == ry && o.w_mm == r.w_mm && o.h_mm == r.h_mm && o.kind == r.kind
+                    o.x_mm == rx
+                        && o.y_mm == ry
+                        && o.w_mm == r.w_mm
+                        && o.h_mm == r.h_mm
+                        && o.kind == r.kind
                 });
                 if !found {
                     return Err(format!("rot180 symmetry violation on zone {}", r.kind));
@@ -94,8 +98,10 @@ impl MapGrid {
             for z in zones {
                 let gx0 = (z.x_mm / CELL_SIZE_MM).clamp(0, GRID_W as i32) as usize;
                 let gy0 = (z.y_mm / CELL_SIZE_MM).clamp(0, GRID_H as i32) as usize;
-                let gx1 = ((z.x_mm + z.w_mm + CELL_SIZE_MM - 1) / CELL_SIZE_MM).clamp(0, GRID_W as i32) as usize;
-                let gy1 = ((z.y_mm + z.h_mm + CELL_SIZE_MM - 1) / CELL_SIZE_MM).clamp(0, GRID_H as i32) as usize;
+                let gx1 = ((z.x_mm + z.w_mm + CELL_SIZE_MM - 1) / CELL_SIZE_MM)
+                    .clamp(0, GRID_W as i32) as usize;
+                let gy1 = ((z.y_mm + z.h_mm + CELL_SIZE_MM - 1) / CELL_SIZE_MM)
+                    .clamp(0, GRID_H as i32) as usize;
                 for gy in gy0..gy1 {
                     for gx in gx0..gx1 {
                         cells[gy * GRID_W + gx] |= flag;
@@ -189,7 +195,11 @@ impl MapGrid {
                 let ny = cy as isize + dy;
                 if nx >= 0 && ny >= 0 {
                     let (ux, uy) = (nx as usize, ny as usize);
-                    if ux + 1 < GRID_W && uy + 1 < GRID_H && !visited[uy * GRID_W + ux] && passable_2x2(ux, uy) {
+                    if ux + 1 < GRID_W
+                        && uy + 1 < GRID_H
+                        && !visited[uy * GRID_W + ux]
+                        && passable_2x2(ux, uy)
+                    {
                         visited[uy * GRID_W + ux] = true;
                         q.push_back((ux, uy));
                     }

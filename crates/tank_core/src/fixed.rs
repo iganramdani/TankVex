@@ -5,9 +5,10 @@ pub const DECISION_INTERVAL_TICKS: u32 = 6;
 pub const MAX_MATCH_TICKS: u32 = 14_400; // 8 minutes at 30 Hz
 
 pub const RICOCHET_BRADS: u16 = 12_743; // 70 deg in 16-bit Brads
-pub const COS_MIN_Q15: i32 = 11_207;    // cos(70 deg) in Q15
+pub const COS_MIN_Q15: i32 = 11_207; // cos(70 deg) in Q15
 
 /// 4,096-entry Q15 cosine LUT (-32768..=32767) covering [0, 360) degrees.
+#[rustfmt::skip]
 pub const COS_LUT_Q15: [i32; 4096] = [
     32767, 32767, 32767, 32767, 32767, 32767, 32767, 32766, 32766, 32765, 32764, 32763, 32762, 32761, 32760, 32759,
     32758, 32757, 32756, 32754, 32753, 32751, 32749, 32748, 32746, 32744, 32742, 32740, 32738, 32736, 32733, 32731,
@@ -308,7 +309,11 @@ pub fn atan2_brads(dy: i64, dx: i64) -> u16 {
     }
     let ax = dx.abs();
     let ay = dy.abs();
-    let (num, den, swapped) = if ay <= ax { (ay, ax, false) } else { (ax, ay, true) };
+    let (num, den, swapped) = if ay <= ax {
+        (ay, ax, false)
+    } else {
+        (ax, ay, true)
+    };
     // Q15 ratio r in [0, 32768], polynomial approximation of atan(r) in Brads (0..8192 = 0..45 deg):
     // atan(r) ~= r * (10430 - 2238 * r^2) / 32768  (with second-order correction <= 0.08 deg)
     let r_q15 = (num * 32_768) / den.max(1);

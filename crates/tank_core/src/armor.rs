@@ -46,7 +46,11 @@ pub fn compute_pen_x800(attacker: &ClassSpec, distance_m: i64) -> i64 {
 }
 
 #[inline]
-pub fn compute_effective_armor_mm(base_armor_mm: i64, slope_pct: i64, impact_angle_brads: u16) -> i64 {
+pub fn compute_effective_armor_mm(
+    base_armor_mm: i64,
+    slope_pct: i64,
+    impact_angle_brads: u16,
+) -> i64 {
     let cos_q15 = lut_cos_q15(impact_angle_brads).max(COS_MIN_Q15) as i64;
     (base_armor_mm * slope_pct * 32_768) / (100 * cos_q15)
 }
@@ -74,7 +78,8 @@ pub fn resolve_hit(
         };
     }
 
-    let eff_armor = compute_effective_armor_mm(base_armor, defender.slope_pct as i64, impact_angle_brads);
+    let eff_armor =
+        compute_effective_armor_mm(base_armor, defender.slope_pct as i64, impact_angle_brads);
     let penetrated = pen_x800 > eff_armor * 800;
 
     let track_damage = if sector == HitSector::Side {

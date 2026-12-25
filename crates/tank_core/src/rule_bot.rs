@@ -72,16 +72,16 @@ pub fn decide_action(
             let ey = state.enemy_last_y_mm[my_team][i];
             let dist = distance_mm(mx, my, ex, ey);
             let vis = state.enemy_visible[my_team][i];
-            if best_slot.is_none_or(|(_, _, bd, bvis)| {
-                (vis && !bvis) || (vis == bvis && dist < bd)
-            }) {
+            if best_slot
+                .is_none_or(|(_, _, bd, bvis)| (vis && !bvis) || (vis == bvis && dist < bd))
+            {
                 best_slot = Some((slot, i, dist, vis));
             }
         }
         slot = slot.saturating_add(1);
     }
 
-    // Deterministic lane waypoint when no enemy is known yet
+    // Deterministic rot180-symmetric lane waypoints when no enemy is known yet
     let (wp_x, wp_y) = match personality {
         RuleBotPersonality::Flanker => {
             if my_team == 0 {
@@ -92,9 +92,9 @@ pub fn decide_action(
         }
         RuleBotPersonality::Defensive => {
             if my_team == 0 {
-                (380_000, 380_000)
+                (330_000, 420_000)
             } else {
-                (620_000, 620_000)
+                (670_000, 580_000)
             }
         }
         RuleBotPersonality::SniperOverwatch => {
@@ -104,7 +104,20 @@ pub fn decide_action(
                 (680_000, 500_000)
             }
         }
-        RuleBotPersonality::Brawler => (500_000, 500_000),
+        RuleBotPersonality::Brawler => {
+            // Bypass central_ruin via open valley corridor, then sweep across opponent half
+            if my_team == 0 {
+                if my < 460_000 {
+                    (360_000, 520_000)
+                } else {
+                    (640_000, 620_000)
+                }
+            } else if my > 540_000 {
+                (640_000, 480_000)
+            } else {
+                (360_000, 380_000)
+            }
+        }
     };
 
     let mut desired_world_dir = atan2_brads((wp_y - my) as i64, (wp_x - mx) as i64);

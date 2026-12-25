@@ -47,7 +47,8 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                 let h_num = spec.hull_turn_brads_s + state.hull_turn_rem[i] as i32;
                 let step_turn = h_num / TICK_RATE_HZ;
                 state.hull_turn_rem[i] = (h_num % TICK_RATE_HZ) as i16;
-                state.hull_brads[i] = slew_toward(state.hull_brads[i], desired_world_dir, step_turn);
+                state.hull_brads[i] =
+                    slew_toward(state.hull_brads[i], desired_world_dir, step_turn);
             }
             let desired_signed = if tactical_reverse {
                 -target_speed

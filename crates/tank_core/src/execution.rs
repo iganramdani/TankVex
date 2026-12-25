@@ -17,7 +17,11 @@ pub fn slew_toward(current: u16, target: u16, max_step: i32) -> u16 {
 }
 
 #[inline]
-pub fn check_fire_legality(state: &WorldState, tank_id: usize, aim_error_brads: i32) -> FireMaskReason {
+pub fn check_fire_legality(
+    state: &WorldState,
+    tank_id: usize,
+    aim_error_brads: i32,
+) -> FireMaskReason {
     if state.gun_disabled(tank_id) {
         FireMaskReason::GunDisabled
     } else if state.ammo[tank_id] == 0 {
