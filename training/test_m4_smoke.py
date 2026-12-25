@@ -1190,6 +1190,51 @@ def test_v3_7_dual_slot5_cap30_ablation() -> None:
     assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 
+def test_v3_8_dual_slot6_shock_isolation() -> None:
+    import ast
+    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
+
+    ns = argparse.Namespace(
+        mode="dual-slot6",
+        num_envs=32,
+        rollout_steps=256,
+        gamma=0.997,
+        bc_steps=512,
+        bc_epochs=10,
+        draw_penalty=0.30,
+        actor_lr=1e-4,
+        critic_lr=5e-4,
+        entropy_start=0.01,
+        entropy_end=0.003,
+        warmup_updates=15,
+        total_updates=150,
+        eval_every=50,
+        eval_seeds=8,
+        no_fail_fast_gates=False,
+        dry_run=True,
+    )
+    waves = _execution_waves(ns)
+    assert len(waves) == 2
+    assert [n for n, _ in waves[0]] == ["bc_stage_u00000"]
+    assert [n for n, _ in waves[1]] == ["arm_w40", "arm_lrhalf"]
+    flat = dict(arm for w in waves for arm in w)
+    for name, cmd in flat.items():
+        assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{name} missing locked 512x10"
+        assert "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{name} missing BC Brawler lock"
+        assert "--eval-every 25 " in cmd, f"{name} missing --eval-every 25"
+        assert cmd.count("--warmup-updates") == 1, f"{name} duplicate --warmup-updates"
+        assert cmd.count("--actor-lr") == 1, f"{name} duplicate --actor-lr"
+    for arm_name in ("arm_w40", "arm_lrhalf"):
+        assert "--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 " in flat[arm_name]
+        assert "--stuck-penalty-weight 0.0005 --stuck-penalty-cap 0.15 " in flat[arm_name]
+    assert "--warmup-updates 40 --actor-lr 0.0001 " in flat["arm_w40"]
+    assert "--warmup-updates 15 --actor-lr 0.00005 " in flat["arm_lrhalf"]
+
+    remote_code = build_remote_script(ns)
+    ast.parse(remote_code)
+    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1213,6 +1258,7 @@ def main() -> None:
     test_v3_5_dual_slot3_kl_schedule_ablation()
     test_v3_6_active_stuck_penalty_and_dual_slot4()
     test_v3_7_dual_slot5_cap30_ablation()
+    test_v3_8_dual_slot6_shock_isolation()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1228,7 +1274,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 
