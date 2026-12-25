@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Pure-Python stdlib Termux launcher & poller for TankVex M4 on Kaggle GPU T4 x2 (v2).
+"""Pure-Python stdlib Termux launcher & poller for TankVex M4 on Kaggle GPU T4 x2 (v3).
 
-Modes:
-- smoke      : Fast benchmark re-smoke (mirrored BC + u00000 + MAPPO + batched gauntlet)
-- dual-slot1 : Parallel T4 x2 Dual-Arm (arm_a_v2_s42 + arm_b_v2_s137, dp=0.30, gamma=0.997, r=256)
-- dual-slot2 : Parallel T4 x2 Dual-Arm (arm_c_v2_dp25 dp=0.25 + arm_d_v2_dp35_bc20 dp=0.35 bc=20ep)
+Modes (all 4 Re-Gate v3 arms share seed=42, bc_seed=7001, dp=0.30, bc=15ep for pure 1-to-1 isolation):
+- smoke      : Fast benchmark re-smoke (mirrored BC + u00000 + MAPPO + Layer 0 telemetry + trajectory summary)
+- dual-slot1 : Parallel T4 x2 (arm_a_v3_ctrl Control + arm_b_v3_klbc Baker VPT KL-to-BC 0.05->0.0)
+- dual-slot2 : Parallel T4 x2 (arm_c_v3_critic Ortho+Unclipped VF + arm_d_v3_gradacc Pure full-batch grad_accum)
 - train      : Custom single-GPU run
 """
 
@@ -72,9 +72,10 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
                 ),
             )
         ]
-    base_v2 = (
+    base_v3 = (
         f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
-        f"--gamma {args.gamma} --bc-steps {args.bc_steps} "
+        f"--gamma {args.gamma} --bc-steps {args.bc_steps} --bc-epochs {args.bc_epochs} "
+        f"--draw-penalty {args.draw_penalty} "
         f"--actor-lr {args.actor_lr} --critic-lr {args.critic_lr} "
         f"--entropy-start {args.entropy_start} --entropy-end {args.entropy_end} "
         f"--warmup-updates {args.warmup_updates} --total-updates {args.total_updates} "
@@ -84,31 +85,30 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
     if args.mode == "dual-slot1":
         return [
             (
-                "arm_a_v2_s42",
+                "arm_a_v3_ctrl",
                 f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
-                f"--bc-epochs {args.bc_epochs} --draw-penalty {args.draw_penalty} "
-                f"{base_v2} --registry-dir /kaggle/working/m4_arm_a_v2_s42",
+                f"{base_v3} --registry-dir /kaggle/working/m4_arm_a_v3_ctrl",
             ),
             (
-                "arm_b_v2_s137",
-                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 137 --bc-seed 7002 "
-                f"--bc-epochs {args.bc_epochs} --draw-penalty {args.draw_penalty} "
-                f"{base_v2} --registry-dir /kaggle/working/m4_arm_b_v2_s137",
+                "arm_b_v3_klbc",
+                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 42 --bc-seed 7001 "
+                f"--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 "
+                f"{base_v3} --registry-dir /kaggle/working/m4_arm_b_v3_klbc",
             ),
         ]
     if args.mode == "dual-slot2":
         return [
             (
-                "arm_c_v2_dp25",
-                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 2026 --bc-seed 7003 "
-                f"--bc-epochs {args.bc_epochs} --draw-penalty 0.25 "
-                f"{base_v2} --registry-dir /kaggle/working/m4_arm_c_v2_dp25",
+                "arm_c_v3_critic",
+                f"python3 training/train_m4_kaggle.py --device cuda:0 --seed 42 --bc-seed 7001 "
+                f"--value-clip-eps 0.0 --critic-ortho-init "
+                f"{base_v3} --registry-dir /kaggle/working/m4_arm_c_v3_critic",
             ),
             (
-                "arm_d_v2_dp35_bc20",
-                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 777 --bc-seed 7004 "
-                f"--bc-epochs 20 --draw-penalty 0.35 "
-                f"{base_v2} --registry-dir /kaggle/working/m4_arm_d_v2_dp35_bc20",
+                "arm_d_v3_gradacc",
+                f"python3 training/train_m4_kaggle.py --device cuda:1 --seed 42 --bc-seed 7001 "
+                f"--grad-accum-full-batch "
+                f"{base_v3} --registry-dir /kaggle/working/m4_arm_d_v3_gradacc",
             ),
         ]
     return [
@@ -116,8 +116,7 @@ def _arm_commands(args: argparse.Namespace) -> List[Tuple[str, str]]:
             "train",
             (
                 f"python3 training/train_m4_kaggle.py --device cuda:0 "
-                f"--bc-epochs {args.bc_epochs} --draw-penalty {args.draw_penalty} "
-                f"{base_v2} --registry-dir /kaggle/working/m4_registry"
+                f"{base_v3} --registry-dir /kaggle/working/m4_registry"
             ),
         )
     ]
@@ -155,8 +154,17 @@ run("python3 training/test_m4_smoke.py", cwd=str(repo_dir), env=env)
 
 arms = json.loads({arms_json!r})
 t_train = time.perf_counter()
+arm_logs = []
 if len(arms) == 1:
-    run(arms[0][1], cwd=str(repo_dir), env=env)
+    name, cmd = arms[0]
+    log_p = pathlib.Path(f"/kaggle/working/{{name}}.log")
+    with open(log_p, "w", encoding="utf-8") as fh:
+        r = subprocess.run(cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
+    txt = log_p.read_text(encoding="utf-8", errors="replace")
+    print(txt[-2500:], flush=True)
+    if r.returncode != 0:
+        sys.exit(r.returncode)
+    arm_logs.append((name, log_p))
 else:
     procs = []
     for name, cmd in arms:
@@ -171,7 +179,8 @@ else:
         fh.close()
         print(f"\\n=== ARM {{name}} EXIT={{rc}} ===", flush=True)
         txt = log_p.read_text(encoding="utf-8", errors="replace")
-        print(txt[-4000:], flush=True)
+        print(txt[-1800:], flush=True)
+        arm_logs.append((name, log_p))
         if rc != 0:
             rc_fail = rc
     if rc_fail != 0:
@@ -180,9 +189,40 @@ else:
 train_s = time.perf_counter() - t_train
 print(f"M4_KAGGLE_TRAIN_WALL_S={{train_s:.2f}} TOTAL_WALL_S={{time.perf_counter() - t0:.2f}}", flush=True)
 
-for p in sorted(pathlib.Path("/kaggle/working").glob("m4_*/**/manifest.json")):
-    print(f"=== MANIFEST: {{p}} ===", flush=True)
-    print(p.read_text(encoding="utf-8"), flush=True)
+# Compact end-of-log summary (anti-clipping: always fits inside final 8000 chars of Kaggle stdout)
+print("\\n=== ALL_ARMS_M4_TRAJECTORY_SUMMARY ===", flush=True)
+for name, log_p in arm_logs:
+    print(f"--- ARM: {{name}} ---", flush=True)
+    for line in log_p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith(("M4_BC_WARMSTART", "M4_TRAJ")):
+            print(line, flush=True)
+
+print("\\n=== COMPACT_FINAL_MANIFESTS ===", flush=True)
+for reg_dir in sorted(pathlib.Path("/kaggle/working").glob("m4_*")):
+    if not reg_dir.is_dir():
+        continue
+    manifests = sorted(reg_dir.glob("*/manifest.json"))
+    if not manifests:
+        continue
+    last_m = json.loads(manifests[-1].read_text(encoding="utf-8"))
+    gm = last_m.get("gauntlet_metrics", {{}})
+    ba = last_m.get("behavior_audit", {{}})
+    pg = last_m.get("promotion_gate", {{}})
+    per_p = {{k: {{"wr": v.get("win_rate"), "d": v.get("draws"), "to": v.get("timeouts")}} for k, v in gm.get("per_personality", {{}}).items()}}
+    compact = {{
+        "arm_dir": reg_dir.name,
+        "ckpt": last_m.get("checkpoint_id"),
+        "agg_wr": gm.get("aggregate_win_rate"),
+        "draw_rate": gm.get("draw_rate"),
+        "avg_dur_s": gm.get("avg_duration_s"),
+        "worst_p": pg.get("worst_personality"),
+        "worst_p_wr": pg.get("worst_personality_win_rate"),
+        "fire": ba.get("fire_utilization_rate"),
+        "stuck": ba.get("stuck_step_rate"),
+        "ammo0": ba.get("disabled_by_ammo_count"),
+        "per_p": per_p,
+    }}
+    print(json.dumps(compact, sort_keys=True), flush=True)
 print("TANKVEX_M4_KAGGLE_DONE", flush=True)
 '''
 

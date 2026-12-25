@@ -1,26 +1,30 @@
-"""TankVex M4 CTDE MAPPO Trainer (Locked Contract v2).
+"""TankVex M4 CTDE MAPPO Trainer (Locked Contract v3 — Telemetry + Isolated Stabilization).
 
 Implements:
 - Shared fog-safe GRU Actor (`TankActorNet`) + Training-only Centralized Critic (`TankCentralCriticNet`)
-- Optional short BC warm-start (`bc_train_on_buffer`) as weight initialization only (BC loss = 0 during MAPPO)
+- Optional short BC warm-start (`bc_train_on_buffer`) as weight initialization
+- Optional Baker VPT KL-to-frozen-BC anchor with linear decay (`kl_bc_start -> kl_bc_end`)
+- Optional Critic stability mode (`critic_ortho_init` + unclipped VF via `value_clip_eps=0.0`)
+- Optional full-batch gradient accumulation (`grad_accum_full_batch=True`, exact `minibatch=1` equiv)
+- Layer 0 diagnostic telemetry: `explained_variance`, `approx_kl`, `clip_frac`, `vf_clip_frac`,
+  `actor_grad_norm`, `critic_grad_norm`, `kl_bc`, `kl_bc_coef`
 - Vectorized `[T*B]` pre-encoding before GRUCell loop for fast CUDA throughput
 - GAE (lambda=0.95, gamma=0.997 per 5 Hz decision step, rollout_steps=256 for long-horizon credit)
-- PPO clip (0.2), epochs (5-10, default 6), minibatch by envs (preserves GRU sequence continuity)
-- Linear entropy decay (0.01 -> 0.003), value clipping + running return normalization, grad clip (0.5)
-- Curriculum transition Critic Warmup (actor frozen, default 15 updates) + temporary actor LR scaling
 - Strict 4-head action masking and dead-tank gradient masking
 """
 
 from __future__ import annotations
 
+import copy
+import math
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributions import Categorical
+from torch.distributions import Categorical, kl_divergence
 
 from training.models import (
     ACTION_MASK_DIM,
@@ -66,9 +70,30 @@ class MAPPOConfig:
     mirror_teams: bool = True
     hidden_dim: int = 128
     seed: int = 42
+    # v3 isolated stabilization interventions (all default OFF = exact v2 Control)
+    kl_bc_start: float = 0.0
+    kl_bc_end: float = 0.0
+    kl_bc_decay_end_update: int = 120
+    critic_ortho_init: bool = False
+    grad_accum_full_batch: bool = False
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
+
+
+def init_critic_orthogonal(
+    critic: TankCentralCriticNet,
+    hidden_gain: float = math.sqrt(2.0),
+    out_gain: float = 0.01,
+) -> None:
+    """Applies orthogonal initialization (sqrt(2) hidden, 0.01 output head, zero bias) to Critic."""
+    out_layer = critic.value_head[-1]
+    for mod in critic.modules():
+        if isinstance(mod, nn.Linear):
+            gain = out_gain if mod is out_layer else hidden_gain
+            nn.init.orthogonal_(mod.weight, gain=gain)
+            if mod.bias is not None:
+                nn.init.zeros_(mod.bias)
 
 
 class RunningMeanStd:
@@ -165,7 +190,7 @@ def bc_train_on_buffer(
     chunk_len: int = 64,
     max_grad_norm: float = 0.5,
 ) -> Dict[str, float]:
-    """Supervised Behavioral Cloning warm-start (weight initialization only; BC loss = 0 during MAPPO).
+    """Supervised Behavioral Cloning warm-start (weight initialization; optional frozen KL anchor).
 
     Trains `actor` via truncated-BPTT `forward_sequence` with strict 4-head action masking and
     alive-only cross-entropy so dead tanks never corrupt gradients.
@@ -406,7 +431,7 @@ class RolloutBuffer:
 
 
 class MAPPOTrainer:
-    """CTDE MAPPO optimizer with vectorized recurrent updates and critic warmup."""
+    """CTDE MAPPO optimizer with vectorized recurrent updates, Layer 0 telemetry & v3 levers."""
 
     def __init__(
         self,
@@ -417,16 +442,36 @@ class MAPPOTrainer:
     ) -> None:
         self.actor = actor.to(device)
         self.critic = critic.to(device)
+        if cfg.critic_ortho_init:
+            init_critic_orthogonal(self.critic)
         self.cfg = cfg
         self.device = device
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=cfg.actor_lr, eps=1e-5)
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=cfg.critic_lr, eps=1e-5)
         self.ret_norm = RunningMeanStd()
+        self.bc_actor: Optional[TankActorNet] = None
         self.update_step = 0
+
+    def snapshot_bc_actor(self) -> None:
+        """Freezes a deep copy of the current (u00000 BC) actor as Baker VPT KL anchor."""
+        anchor = copy.deepcopy(self.actor).to(self.device)
+        anchor.eval()
+        for param in anchor.parameters():
+            param.requires_grad_(False)
+        self.bc_actor = anchor
 
     def current_entropy_coef(self, progress_frac: float) -> float:
         p = float(np.clip(progress_frac, 0.0, 1.0))
         return self.cfg.entropy_start + p * (self.cfg.entropy_end - self.cfg.entropy_start)
+
+    def current_kl_bc_coef(self) -> float:
+        if self.cfg.kl_bc_start <= 0.0 and self.cfg.kl_bc_end <= 0.0:
+            return 0.0
+        if self.update_step <= self.cfg.critic_warmup_updates:
+            return 0.0
+        span = max(1, self.cfg.kl_bc_decay_end_update - self.cfg.critic_warmup_updates)
+        p = float(np.clip((self.update_step - self.cfg.critic_warmup_updates - 1) / span, 0.0, 1.0))
+        return float(self.cfg.kl_bc_start + p * (self.cfg.kl_bc_end - self.cfg.kl_bc_start))
 
     def _set_actor_lr(self, lr: float) -> None:
         for pg in self.actor_opt.param_groups:
@@ -442,24 +487,43 @@ class MAPPOTrainer:
             else:
                 self._set_actor_lr(self.cfg.actor_lr)
 
+        # Layer 0 Telemetry: Explained Variance of critic predictions vs rollout returns
+        y_true = buf.returns.reshape(-1)
+        y_pred = buf.values.reshape(-1)
+        var_y = float(np.var(y_true))
+        explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(y_true - y_pred) / var_y)
+
         self.ret_norm.update(buf.returns)
         ent_coef = self.current_entropy_coef(progress_frac)
+        kl_bc_coef = self.current_kl_bc_coef() if not actor_frozen else 0.0
+        use_kl_bc = (not actor_frozen) and (kl_bc_coef > 0.0) and (self.bc_actor is not None)
 
-        # Normalize advantages globally across the rollout batch
+        # Normalize advantages globally across the full rollout batch
         adv_mean = float(np.mean(buf.advantages))
         adv_std = float(np.std(buf.advantages) + 1e-8)
         norm_adv_np = (buf.advantages - adv_mean) / adv_std
 
         env_indices = np.arange(buf.num_envs)
         mb_envs = max(1, buf.num_envs // max(1, self.cfg.num_minibatches))
+        total_alive_all = float(max(np.sum(buf.alive_mask), 1.0))
 
         policy_losses: List[float] = []
         value_losses: List[float] = []
         entropies: List[float] = []
         clip_fracs: List[float] = []
+        vf_clip_fracs: List[float] = []
+        approx_kls: List[float] = []
+        kl_bcs: List[float] = []
+        actor_grad_norms: List[float] = []
+        critic_grad_norms: List[float] = []
 
         for _ in range(self.cfg.ppo_epochs):
             np.random.shuffle(env_indices)
+            if self.cfg.grad_accum_full_batch:
+                self.critic_opt.zero_grad(set_to_none=True)
+                if not actor_frozen:
+                    self.actor_opt.zero_grad(set_to_none=True)
+
             for start in range(0, buf.num_envs, mb_envs):
                 e_idx = env_indices[start : start + mb_envs]
                 if e_idx.size == 0:
@@ -468,6 +532,7 @@ class MAPPOTrainer:
                 b_e = e_idx.size
                 n_a = buf.n_agents
                 b_agents = b_e * n_a
+                env_frac = float(b_e) / float(buf.num_envs)
 
                 # Critic minibatch [T * B_e, ...]
                 c_tok = torch.as_tensor(buf.critic_tokens[:, e_idx], device=self.device).reshape(
@@ -486,20 +551,42 @@ class MAPPOTrainer:
                 ret_norm_t = self.ret_norm.normalize(ret_t)
                 old_val_norm = self.ret_norm.normalize(old_val)
                 pred_norm = self.ret_norm.normalize(pred_val)
-                pred_clipped = old_val_norm + torch.clamp(
-                    pred_norm - old_val_norm,
-                    -self.cfg.value_clip_eps,
-                    self.cfg.value_clip_eps,
-                )
                 v_loss_unclipped = (pred_norm - ret_norm_t) ** 2
-                v_loss_clipped = (pred_clipped - ret_norm_t) ** 2
-                v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
 
-                self.critic_opt.zero_grad(set_to_none=True)
-                (self.cfg.value_loss_coef * v_loss).backward()
-                nn.utils.clip_grad_norm_(self.critic.parameters(), self.cfg.max_grad_norm)
-                self.critic_opt.step()
+                if self.cfg.value_clip_eps > 0.0:
+                    pred_clipped = old_val_norm + torch.clamp(
+                        pred_norm - old_val_norm,
+                        -self.cfg.value_clip_eps,
+                        self.cfg.value_clip_eps,
+                    )
+                    v_loss_clipped = (pred_clipped - ret_norm_t) ** 2
+                    v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
+                    with torch.no_grad():
+                        vf_cf = float(
+                            ((pred_norm - old_val_norm).abs() > self.cfg.value_clip_eps)
+                            .float()
+                            .mean()
+                            .item()
+                        )
+                else:
+                    v_loss = 0.5 * v_loss_unclipped.mean()
+                    vf_cf = 0.0
+
+                if self.cfg.grad_accum_full_batch:
+                    (env_frac * self.cfg.value_loss_coef * v_loss).backward()
+                else:
+                    self.critic_opt.zero_grad(set_to_none=True)
+                    (self.cfg.value_loss_coef * v_loss).backward()
+                    c_gn = float(
+                        nn.utils.clip_grad_norm_(
+                            self.critic.parameters(), self.cfg.max_grad_norm
+                        ).item()
+                    )
+                    self.critic_opt.step()
+                    critic_grad_norms.append(c_gn)
+
                 value_losses.append(float(v_loss.item()))
+                vf_clip_fracs.append(vf_cf)
 
                 if actor_frozen:
                     continue
@@ -566,21 +653,78 @@ class MAPPOTrainer:
                 surr1 = ratio * adv
                 surr2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * adv
 
-                denom = alive.sum().clamp(min=1.0)
+                mb_alive_sum = alive.sum().clamp(min=1.0)
+                denom = (
+                    torch.tensor(total_alive_all, dtype=alive.dtype, device=self.device)
+                    if self.cfg.grad_accum_full_batch
+                    else mb_alive_sum
+                )
                 pg_loss = -(torch.min(surr1, surr2) * alive).sum() / denom
                 ent_loss = (new_ent * alive).sum() / denom
                 actor_loss = pg_loss - ent_coef * ent_loss
 
-                self.actor_opt.zero_grad(set_to_none=True)
-                actor_loss.backward()
-                nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.max_grad_norm)
-                self.actor_opt.step()
+                kl_bc_val = 0.0
+                if use_kl_bc and self.bc_actor is not None:
+                    with torch.no_grad():
+                        bm, bs, bt, bf, _ = self.bc_actor.forward_sequence(
+                            s_v, ter, a_t, a_m, e_t, e_m, g_v, h0, dones_t
+                        )
+                        bc_flat = (
+                            bm.reshape(t_len * b_agents, -1),
+                            bs.reshape(t_len * b_agents, -1),
+                            bt.reshape(t_len * b_agents, -1),
+                            bf.reshape(t_len * b_agents, -1),
+                        )
+                        bc_dists = multi_head_distributions(bc_flat, am)
+                    kl_elem = sum(
+                        kl_divergence(d_c, d_b) for d_c, d_b in zip(dists, bc_dists)
+                    ).reshape(t_len, b_e, n_a)
+                    kl_elem = torch.clamp(kl_elem, min=0.0)
+                    kl_bc_loss = (kl_elem * alive).sum() / denom
+                    actor_loss = actor_loss + kl_bc_coef * kl_bc_loss
+                    kl_bc_val = float(((kl_elem * alive).sum() / mb_alive_sum).item())
 
-                policy_losses.append(float(pg_loss.item()))
-                entropies.append(float(ent_loss.item()))
+                if self.cfg.grad_accum_full_batch:
+                    actor_loss.backward()
+                else:
+                    self.actor_opt.zero_grad(set_to_none=True)
+                    actor_loss.backward()
+                    a_gn = float(
+                        nn.utils.clip_grad_norm_(
+                            self.actor.parameters(), self.cfg.max_grad_norm
+                        ).item()
+                    )
+                    self.actor_opt.step()
+                    actor_grad_norms.append(a_gn)
+
                 with torch.no_grad():
-                    cf = (((ratio - 1.0).abs() > self.cfg.clip_eps).float() * alive).sum() / denom
-                    clip_fracs.append(float(cf.item()))
+                    pg_report = float((-(torch.min(surr1, surr2) * alive).sum() / mb_alive_sum).item())
+                    ent_report = float(((new_ent * alive).sum() / mb_alive_sum).item())
+                    cf = (((ratio - 1.0).abs() > self.cfg.clip_eps).float() * alive).sum() / mb_alive_sum
+                    # Exact positive Schulman KL estimator: (r - 1) - log(r) >= 0
+                    akl = (((ratio - 1.0) - log_ratio) * alive).sum() / mb_alive_sum
+                policy_losses.append(pg_report)
+                entropies.append(ent_report)
+                clip_fracs.append(float(cf.item()))
+                approx_kls.append(float(max(0.0, akl.item())))
+                kl_bcs.append(kl_bc_val)
+
+            if self.cfg.grad_accum_full_batch:
+                c_gn = float(
+                    nn.utils.clip_grad_norm_(
+                        self.critic.parameters(), self.cfg.max_grad_norm
+                    ).item()
+                )
+                self.critic_opt.step()
+                critic_grad_norms.append(c_gn)
+                if not actor_frozen:
+                    a_gn = float(
+                        nn.utils.clip_grad_norm_(
+                            self.actor.parameters(), self.cfg.max_grad_norm
+                        ).item()
+                    )
+                    self.actor_opt.step()
+                    actor_grad_norms.append(a_gn)
 
         return {
             "update_step": float(self.update_step),
@@ -590,6 +734,13 @@ class MAPPOTrainer:
             "entropy": float(np.mean(entropies)) if entropies else 0.0,
             "entropy_coef": ent_coef,
             "clip_frac": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
+            "vf_clip_frac": float(np.mean(vf_clip_fracs)) if vf_clip_fracs else 0.0,
+            "explained_variance": explained_var,
+            "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
+            "actor_grad_norm": float(np.mean(actor_grad_norms)) if actor_grad_norms else 0.0,
+            "critic_grad_norm": float(np.mean(critic_grad_norms)) if critic_grad_norms else 0.0,
+            "kl_bc": float(np.mean(kl_bcs)) if kl_bcs else 0.0,
+            "kl_bc_coef": kl_bc_coef,
             "r_win_mean": float(np.mean(buf.r_win)),
             "r_hp_mean": float(np.mean(buf.r_hp)),
             "r_ff_mean": float(np.mean(buf.r_ff)),
@@ -600,6 +751,7 @@ class MAPPOTrainer:
         return {
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
+            "bc_actor": self.bc_actor.state_dict() if self.bc_actor is not None else None,
             "actor_opt": self.actor_opt.state_dict(),
             "critic_opt": self.critic_opt.state_dict(),
             "ret_norm": self.ret_norm.state_dict(),
@@ -610,6 +762,10 @@ class MAPPOTrainer:
     def load_state_dict(self, ckpt: Dict[str, object]) -> None:
         self.actor.load_state_dict(ckpt["actor"])
         self.critic.load_state_dict(ckpt["critic"])
+        if ckpt.get("bc_actor") is not None:
+            self.snapshot_bc_actor()
+            assert self.bc_actor is not None
+            self.bc_actor.load_state_dict(ckpt["bc_actor"])
         self.actor_opt.load_state_dict(ckpt["actor_opt"])
         self.critic_opt.load_state_dict(ckpt["critic_opt"])
         self.ret_norm.load_state_dict(ckpt["ret_norm"])

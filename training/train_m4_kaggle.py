@@ -1,15 +1,17 @@
-"""TankVex M4 Reproducible Kaggle GPU T4 / Local CTDE MAPPO Training Runner (v2).
+"""TankVex M4 Reproducible Kaggle GPU T4 / Local CTDE MAPPO Training Runner (v3).
 
 Features:
 - Fail-fast C ABI shared library check (builds `tank_ffi` if cargo is present; no silent fallback)
 - Mirrored Team 0 / Team 1 training in BOTH BC warm-start and MAPPO rollouts (50% Team 0, 50% Team 1)
 - Long-horizon credit assignment (`--gamma 0.997`, `--rollout-steps 256`)
-- Longer Behavioral Cloning warm-start (`--bc-steps 1536`) + mandatory `u00000` pure-BC gauntlet eval
-- Anti-unlearning MAPPO defaults (`--warmup-updates 15`, `--entropy-start 0.01`, `--entropy-end 0.003`,
-  `--actor-lr 1e-4`)
-- Training-only timeout draw penalty (`--draw-penalty 0.30`, kept in 0.25-0.35; official gauntlet draw 0.0)
-- Resume from immutable checkpoint (`--resume`)
-- Periodic vectorized 4-personality mini-gauntlet eval, immutable registry write, & lazy ONNX export
+- Behavioral Cloning warm-start (`--bc-steps 1536`, `--bc-epochs 15`) + mandatory `u00000` eval
+- Layer 0 Diagnostic Telemetry (`ev`, `kl`, `cf`, `vfcf`, `agn`, `cgn`, `klbc`) on every update
+- Isolated v3 stabilization flags:
+  * Baker VPT KL-to-frozen-BC anchor (`--kl-bc-start`, `--kl-bc-end`, `--kl-bc-decay-end-update`)
+  * Critic stability (`--value-clip-eps 0.0`, `--critic-ortho-init`)
+  * Pure full-batch gradient accumulation (`--grad-accum-full-batch`, exact `minibatch=1` equiv)
+- Mandatory `M4_TRAJECTORY_SUMMARY` block printed at end of run with explicit 5-gate Scorecard
+  (`fire >= 0.010`, `draw <= 0.35`, `agg_wr >= 0.45`, `worst_p >= 0.30`, `stuck_step_rate <= 0.05`)
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -61,6 +63,62 @@ from training.models import (  # noqa: E402
     TankCentralCriticNet,
 )
 from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
+
+# Locked Full-Burn Re-Gate Scorecard thresholds (including Muse 20:56 WIB stuck_step_rate gate)
+SCORECARD_MIN_FIRE = 0.010
+SCORECARD_MAX_DRAW = 0.35
+SCORECARD_MIN_AGG_WR = 0.45
+SCORECARD_MIN_WORST_P = 0.30
+SCORECARD_MAX_STUCK = 0.05
+
+
+def evaluate_full_burn_scorecard(
+    agg_wr: float,
+    worst_p_wr: float,
+    fire_rate: float,
+    draw_rate: float,
+    stuck_rate: float,
+) -> Dict[str, bool]:
+    """Evaluates the 5-metric Re-Gate Full-Burn Scorecard (fire, draw, agg_wr, worst_p, stuck)."""
+    p_fire = fire_rate >= SCORECARD_MIN_FIRE
+    p_draw = draw_rate <= SCORECARD_MAX_DRAW
+    p_agg = agg_wr >= SCORECARD_MIN_AGG_WR
+    p_worst = worst_p_wr >= SCORECARD_MIN_WORST_P
+    p_stuck = stuck_rate <= SCORECARD_MAX_STUCK
+    return {
+        "pass_fire": p_fire,
+        "pass_draw": p_draw,
+        "pass_agg_wr": p_agg,
+        "pass_worst_p": p_worst,
+        "pass_stuck": p_stuck,
+        "all_pass": bool(p_fire and p_draw and p_agg and p_worst and p_stuck),
+    }
+
+
+def format_trajectory_row(
+    ckpt_id: str,
+    agg_wr: float,
+    worst_p_name: str,
+    worst_p_wr: float,
+    fire_rate: float,
+    draw_rate: float,
+    stuck_rate: float,
+    last_stats: Optional[Dict[str, float]] = None,
+) -> str:
+    sc = evaluate_full_burn_scorecard(agg_wr, worst_p_wr, fire_rate, draw_rate, stuck_rate)
+    ev = last_stats.get("explained_variance", 0.0) if last_stats else 0.0
+    kl = last_stats.get("approx_kl", 0.0) if last_stats else 0.0
+    vfcf = last_stats.get("vf_clip_frac", 0.0) if last_stats else 0.0
+    agn = last_stats.get("actor_grad_norm", 0.0) if last_stats else 0.0
+    cgn = last_stats.get("critic_grad_norm", 0.0) if last_stats else 0.0
+    klbc = last_stats.get("kl_bc", 0.0) if last_stats else 0.0
+    return (
+        f"M4_TRAJ ckpt={ckpt_id} agg_wr={agg_wr:.4f} "
+        f"worst_p={worst_p_name}({worst_p_wr:.4f}) "
+        f"fire={fire_rate:.4f} draw={draw_rate:.4f} stk={stuck_rate:.4f} "
+        f"ev={ev:.3f} kl={kl:.4f} vfcf={vfcf:.3f} agn={agn:.3f} cgn={cgn:.3f} "
+        f"klbc={klbc:.4f} scorecard_pass={int(sc['all_pass'])}"
+    )
 
 
 def ensure_cdylib() -> Path:
@@ -226,6 +284,8 @@ def run_and_register_gauntlet(
     registry: CheckpointRegistry,
     sim_commit: str,
     args: argparse.Namespace,
+    trajectory_rows: List[str],
+    last_stats: Optional[Dict[str, float]] = None,
 ) -> None:
     prev_champ: Optional[TankActorNet] = None
     champ_path = registry.latest_champion_weights()
@@ -263,11 +323,23 @@ def run_and_register_gauntlet(
         replay_samples=replays,
         promotion_gate=gate,
     )
+    stuck_rate = float(audit.get("stuck_step_rate", 0.0))
+    traj_line = format_trajectory_row(
+        ckpt_id=ckpt_id,
+        agg_wr=float(metrics["aggregate_win_rate"]),
+        worst_p_name=str(gate["worst_personality"]),
+        worst_p_wr=float(gate["worst_personality_win_rate"]),
+        fire_rate=float(audit["fire_utilization_rate"]),
+        draw_rate=float(metrics["draw_rate"]),
+        stuck_rate=stuck_rate,
+        last_stats=last_stats,
+    )
+    trajectory_rows.append(traj_line)
     print(
         f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
         f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
         f"fire={audit['fire_utilization_rate']:.4f} draw={metrics['draw_rate']:.3f} "
-        f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
+        f"stk={stuck_rate:.4f} promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
         f"manifest={manifest_path}",
         flush=True,
     )
@@ -289,6 +361,7 @@ def train_m4(args: argparse.Namespace) -> None:
         rollout_steps=args.rollout_steps,
         n_per_team=args.n_per_team,
         gamma=args.gamma,
+        value_clip_eps=args.value_clip_eps,
         ppo_epochs=args.ppo_epochs,
         num_minibatches=args.num_minibatches,
         actor_lr=args.actor_lr,
@@ -304,6 +377,11 @@ def train_m4(args: argparse.Namespace) -> None:
         bc_seed=args.bc_seed,
         mirror_teams=True,
         seed=args.seed,
+        kl_bc_start=args.kl_bc_start,
+        kl_bc_end=args.kl_bc_end,
+        kl_bc_decay_end_update=args.kl_bc_decay_end_update,
+        critic_ortho_init=args.critic_ortho_init,
+        grad_accum_full_batch=args.grad_accum_full_batch,
     )
 
     actor = TankActorNet(hidden_dim=cfg.hidden_dim)
@@ -327,6 +405,8 @@ def train_m4(args: argparse.Namespace) -> None:
         cfg.num_envs, cfg.n_per_team, mirror_teams=cfg.mirror_teams
     )
     env_idx_1d = np.arange(cfg.num_envs, dtype=np.int64)
+    trajectory_rows: List[str] = []
+    last_stats: Optional[Dict[str, float]] = None
 
     try:
         if cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None:
@@ -343,10 +423,13 @@ def train_m4(args: argparse.Namespace) -> None:
                 num_minibatches=cfg.num_minibatches,
                 max_grad_norm=cfg.max_grad_norm,
             )
+            if cfg.kl_bc_start > 0.0 or cfg.kl_bc_end > 0.0:
+                trainer.snapshot_bc_actor()
             bc_wall_s = time.perf_counter() - t_bc
             print(
                 f"M4_BC_WARMSTART steps={cfg.bc_steps} epochs={cfg.bc_epochs} seed={cfg.bc_seed} "
-                f"mirror=1 loss_init={bc_stats['bc_loss_init']:.4f} "
+                f"mirror=1 kl_bc_anchor={int(trainer.bc_actor is not None)} "
+                f"loss_init={bc_stats['bc_loss_init']:.4f} "
                 f"loss_final={bc_stats['bc_loss_final']:.4f} "
                 f"acc_move={bc_stats['bc_acc_move']:.3f} "
                 f"acc_target={bc_stats['bc_acc_target']:.3f} "
@@ -354,7 +437,9 @@ def train_m4(args: argparse.Namespace) -> None:
                 flush=True,
             )
             # Mandatory pure-BC baseline eval at u00000 before MAPPO Update 1
-            run_and_register_gauntlet(0, trainer, cfg, device, registry, sim_commit, args)
+            run_and_register_gauntlet(
+                0, trainer, cfg, device, registry, sim_commit, args, trajectory_rows, None
+            )
 
         rng = np.random.default_rng(args.seed)
         env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
@@ -497,12 +582,17 @@ def train_m4(args: argparse.Namespace) -> None:
             trainer.actor.train()
             trainer.critic.train()
             stats = trainer.update(buf, progress_frac=upd / max(1, args.total_updates))
+            last_stats = stats
             elapsed = time.perf_counter() - t_start
             total_env_steps = upd * cfg.num_envs * cfg.rollout_steps
             env_steps_per_s = total_env_steps / max(elapsed, 1e-6)
             print(
                 f"M4_UPDATE step={int(stats['update_step'])} frozen={int(stats['actor_frozen'])} "
                 f"pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
+                f"ev={stats['explained_variance']:.3f} kl={stats['approx_kl']:.4f} "
+                f"cf={stats['clip_frac']:.3f} vfcf={stats['vf_clip_frac']:.3f} "
+                f"agn={stats['actor_grad_norm']:.3f} cgn={stats['critic_grad_norm']:.3f} "
+                f"klbc={stats['kl_bc']:.4f}({stats['kl_bc_coef']:.3f}) "
                 f"ent={stats['entropy']:.3f} r_win={stats['r_win_mean']:.4f} "
                 f"r_hp={stats['r_hp_mean']:.4f} r_ff={stats['r_ff_mean']:.4f} "
                 f"env_steps_s={env_steps_per_s:.1f} elapsed_s={elapsed:.1f}",
@@ -516,19 +606,33 @@ def train_m4(args: argparse.Namespace) -> None:
 
             if upd % args.eval_every == 0 or upd == args.total_updates:
                 run_and_register_gauntlet(
-                    int(stats["update_step"]), trainer, cfg, device, registry, sim_commit, args
+                    int(stats["update_step"]),
+                    trainer,
+                    cfg,
+                    device,
+                    registry,
+                    sim_commit,
+                    args,
+                    trajectory_rows,
+                    last_stats,
                 )
+
+        print("=== M4_TRAJECTORY_SUMMARY ===", flush=True)
+        for row in trajectory_rows:
+            print(row, flush=True)
+        print("=== END_M4_TRAJECTORY_SUMMARY ===", flush=True)
     finally:
         vec.close()
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="TankVex M4 CTDE MAPPO Kaggle T4 Runner (v2)")
+    p = argparse.ArgumentParser(description="TankVex M4 CTDE MAPPO Kaggle T4 Runner (v3)")
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--n-per-team", type=int, default=2)
     p.add_argument("--gamma", type=float, default=0.997)
+    p.add_argument("--value-clip-eps", type=float, default=0.2)
     p.add_argument("--ppo-epochs", type=int, default=6)
     p.add_argument("--num-minibatches", type=int, default=4)
     p.add_argument("--actor-lr", type=float, default=1e-4)
@@ -551,6 +655,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--registry-dir", type=str, default="checkpoints/m4_registry")
     p.add_argument("--resume", type=str, default=None)
     p.add_argument("--export-onnx-on-promote", action="store_true")
+    # v3 isolated stabilization flags
+    p.add_argument("--kl-bc-start", type=float, default=0.0)
+    p.add_argument("--kl-bc-end", type=float, default=0.0)
+    p.add_argument("--kl-bc-decay-end-update", type=int, default=120)
+    p.add_argument("--critic-ortho-init", action="store_true")
+    p.add_argument("--grad-accum-full-batch", action="store_true")
     return p.parse_args()
 
 

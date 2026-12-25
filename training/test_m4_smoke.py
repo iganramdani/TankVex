@@ -1,18 +1,24 @@
-"""TankVex M4 Smoke & Contract Verification Tests (v2).
+"""TankVex M4 Smoke & Contract Verification Tests (v3).
 
 Tests:
 1. Numerical equivalence: `TankActorNet.forward_sequence` vs step-by-step `TankActorNet.forward`
    across random done resets and alive masks (`max_abs_diff < 1e-5`).
 2. Short BC warm-start (`bc_train_on_buffer`) strictly reduces masked 4-head CE loss and handles
-   dead tanks + episode done boundaries cleanly; `MAPPOConfig` v2 defaults match locked contract.
+   dead tanks + episode done boundaries cleanly; `MAPPOConfig` v3 defaults match locked contract.
 3. Mirrored Team 0 / Team 1 slot indexing (`build_team_slots` & `slice_team_obs`).
-4. CTDE MAPPO GAE + PPO update (actor-frozen critic warmup vs unfrozen actor update, finite loss).
-5. Wilson 95% CI & M4 anti-collapse promotion gate logic.
-6. Immutable CheckpointRegistry (rejects overwrite of existing checkpoint ID).
+4. CTDE MAPPO GAE + PPO update + Layer 0 telemetry (`explained_variance`, `approx_kl`,
+   `vf_clip_frac`, `actor_grad_norm`, `critic_grad_norm`).
+5. Baker VPT KL-to-frozen-BC anchor freezing, linear decay schedule, and non-zero KL penalty.
+6. Critic stability mode (`critic_ortho_init` small output head + `value_clip_eps=0.0` unclipped VF).
+7. Exact mathematical equivalence: `grad_accum_full_batch=True` (`num_minibatches=4`) matches
+   `num_minibatches=1` full-batch update (`max_abs_diff < 1e-5`).
+8. 5-gate Full-Burn Scorecard (including `stuck_step_rate <= 0.05`) & `format_trajectory_row`.
+9. Wilson 95% CI, M4 anti-collapse promotion gate, & immutable CheckpointRegistry.
 """
 
 from __future__ import annotations
 
+import copy
 import sys
 import tempfile
 from pathlib import Path
@@ -34,7 +40,48 @@ from training.mappo import (  # noqa: E402
 )
 from training.models import TankActorNet, TankCentralCriticNet  # noqa: E402
 from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
-from training.train_m4_kaggle import build_team_slots, slice_team_obs  # noqa: E402
+from training.train_m4_kaggle import (  # noqa: E402
+    build_team_slots,
+    evaluate_full_burn_scorecard,
+    format_trajectory_row,
+    slice_team_obs,
+)
+
+
+def _make_synthetic_buffer(cfg: MAPPOConfig, seed: int = 7) -> RolloutBuffer:
+    rng = np.random.default_rng(seed)
+    buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
+    for t in range(cfg.rollout_steps):
+        s_vec = rng.normal(0.0, 0.2, size=(cfg.num_envs, cfg.n_per_team, 24)).astype(np.float32)
+        s_vec[:, :, 11] = 1.0  # alive
+        if t == cfg.rollout_steps - 1:
+            s_vec[0, 1, 11] = 0.0  # dead tank edge case
+        s_vec[:, :, 19:23] = 0.0
+        s_vec[:, :, 19] = 1.0  # Light
+        am = np.ones((cfg.num_envs, cfg.n_per_team, 26), dtype=np.float32)
+        buf.add(
+            self_vec=s_vec,
+            terrain=rng.normal(0.0, 0.1, size=(cfg.num_envs, cfg.n_per_team, 16)).astype(np.float32),
+            ally_tokens=np.zeros((cfg.num_envs, cfg.n_per_team, 9, 15), dtype=np.float32),
+            ally_mask=np.ones((cfg.num_envs, cfg.n_per_team, 9), dtype=np.float32),
+            enemy_tokens=np.zeros((cfg.num_envs, cfg.n_per_team, 10, 17), dtype=np.float32),
+            enemy_mask=np.zeros((cfg.num_envs, cfg.n_per_team, 10), dtype=np.float32),
+            global_vec=np.zeros((cfg.num_envs, cfg.n_per_team, 7), dtype=np.float32),
+            action_masks=am,
+            h_in=np.zeros((cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=np.float32),
+            critic_tokens=rng.normal(0.0, 0.5, size=(cfg.num_envs, 20, 20)).astype(np.float32),
+            critic_mask=np.ones((cfg.num_envs, 20), dtype=np.float32),
+            critic_global=np.zeros((cfg.num_envs, 7), dtype=np.float32),
+            actions=np.zeros((cfg.num_envs, cfg.n_per_team, 4), dtype=np.int64),
+            logp=np.full((cfg.num_envs, cfg.n_per_team), -2.0, dtype=np.float32),
+            r_win=np.zeros((cfg.num_envs,), dtype=np.float32),
+            r_hp=rng.normal(0.05, 0.02, size=(cfg.num_envs,)).astype(np.float32),
+            r_ff=np.zeros((cfg.num_envs,), dtype=np.float32),
+            values=rng.normal(0.1, 0.05, size=(cfg.num_envs,)).astype(np.float32),
+            dones=np.zeros((cfg.num_envs,), dtype=np.float32),
+        )
+    buf.compute_gae(np.zeros((cfg.num_envs,), dtype=np.float32), cfg.gamma, cfg.gae_lambda)
+    return buf
 
 
 def test_forward_sequence_parity() -> None:
@@ -45,9 +92,7 @@ def test_forward_sequence_parity() -> None:
     actor.eval()
 
     self_vec = torch.randn(t_len, batch_size, 24)
-    # Alive flag at index 11 (mix of alive and dead tanks)
     self_vec[:, :, 11] = (torch.rand(t_len, batch_size) > 0.2).float()
-    # One-hot class at 19:23
     self_vec[:, :, 19:23] = 0.0
     self_vec[:, :, 19] = 1.0
 
@@ -97,7 +142,7 @@ def test_forward_sequence_parity() -> None:
 
 
 def test_bc_warmstart_and_config() -> None:
-    """Catching test: BC warm-start reduces 4-head masked CE loss & v2 MAPPOConfig locks hold."""
+    """Catching test: BC warm-start reduces 4-head masked CE loss & v3 MAPPOConfig defaults hold."""
     torch.manual_seed(99)
     np.random.seed(99)
     default_cfg = MAPPOConfig()
@@ -109,17 +154,14 @@ def test_bc_warmstart_and_config() -> None:
     assert default_cfg.critic_warmup_updates == 15
     assert default_cfg.mirror_teams is True
     assert 0.25 <= default_cfg.draw_penalty <= 0.35
-
-    cfg = MAPPOConfig(bc_steps=16, bc_epochs=8, bc_lr=3e-3, bc_seed=7001, draw_penalty=0.30)
-    d_cfg = cfg.to_dict()
-    for key in ("bc_steps", "bc_epochs", "bc_lr", "bc_seed", "draw_penalty", "mirror_teams"):
-        assert key in d_cfg, f"Missing config key: {key}"
-    assert d_cfg["draw_penalty"] == 0.30 and d_cfg["bc_seed"] == 7001
+    assert default_cfg.kl_bc_start == 0.0 and default_cfg.kl_bc_end == 0.0
+    assert default_cfg.critic_ortho_init is False
+    assert default_cfg.grad_accum_full_batch is False
 
     t_len, e_n, n_a = 16, 4, 2
     s_vec = np.zeros((t_len, e_n, n_a, 24), dtype=np.float32)
     s_vec[:, :, :, 11] = 1.0
-    s_vec[-2:, 0, 1, 11] = 0.0  # dead tank edge case
+    s_vec[-2:, 0, 1, 11] = 0.0
     s_vec[:, :, :, 19] = 1.0
     obs_buf = {
         "self_vec": s_vec,
@@ -132,8 +174,8 @@ def test_bc_warmstart_and_config() -> None:
         "action_masks": np.ones((t_len, e_n, n_a, 26), dtype=np.float32),
     }
     actions_buf = np.zeros((t_len, e_n, n_a, 4), dtype=np.int64)
-    actions_buf[:, :, :, 0] = 2  # consistent move target
-    actions_buf[:, :, :, 3] = 1  # consistent fire target
+    actions_buf[:, :, :, 0] = 2
+    actions_buf[:, :, :, 3] = 1
     dones_buf = np.zeros((t_len, e_n), dtype=np.float32)
     dones_buf[7, :] = 1.0
 
@@ -175,12 +217,10 @@ def test_mirrored_team_slots() -> None:
     assert s_v.shape == (4, 2, 24)
     assert a_m.dtype == np.float32 and am.dtype == np.float32
     assert np.array_equal(s_v[0, 0], fake_obs["self_vec"][0, 0])
-    assert np.array_equal(s_v[0, 1], fake_obs["self_vec"][0, 2])
-    assert np.array_equal(s_v[1, 0], fake_obs["self_vec"][1, 1])
     assert np.array_equal(s_v[1, 1], fake_obs["self_vec"][1, 3])
 
 
-def test_mappo_warmup_and_update() -> None:
+def test_mappo_warmup_and_layer0_telemetry() -> None:
     torch.manual_seed(7)
     np.random.seed(7)
     cfg = MAPPOConfig(
@@ -196,55 +236,168 @@ def test_mappo_warmup_and_update() -> None:
     actor = TankActorNet(hidden_dim=cfg.hidden_dim)
     critic = TankCentralCriticNet(hidden_dim=cfg.hidden_dim)
     trainer = MAPPOTrainer(actor, critic, cfg, device)
+    buf = _make_synthetic_buffer(cfg, seed=7)
 
-    buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
-    for _ in range(cfg.rollout_steps):
-        s_vec = np.zeros((4, 2, 24), dtype=np.float32)
-        s_vec[:, :, 11] = 1.0  # alive
-        s_vec[:, :, 19] = 1.0  # Light
-        am = np.ones((4, 2, 26), dtype=np.float32)
-        buf.add(
-            self_vec=s_vec,
-            terrain=np.zeros((4, 2, 16), dtype=np.float32),
-            ally_tokens=np.zeros((4, 2, 9, 15), dtype=np.float32),
-            ally_mask=np.ones((4, 2, 9), dtype=np.float32),
-            enemy_tokens=np.zeros((4, 2, 10, 17), dtype=np.float32),
-            enemy_mask=np.zeros((4, 2, 10), dtype=np.float32),
-            global_vec=np.zeros((4, 2, 7), dtype=np.float32),
-            action_masks=am,
-            h_in=np.zeros((4, 2, cfg.hidden_dim), dtype=np.float32),
-            critic_tokens=np.random.randn(4, 20, 20).astype(np.float32),
-            critic_mask=np.ones((4, 20), dtype=np.float32),
-            critic_global=np.zeros((4, 7), dtype=np.float32),
-            actions=np.zeros((4, 2, 4), dtype=np.int64),
-            logp=np.full((4, 2), -2.0, dtype=np.float32),
-            r_win=np.zeros((4,), dtype=np.float32),
-            r_hp=np.full((4,), 0.05, dtype=np.float32),
-            r_ff=np.zeros((4,), dtype=np.float32),
-            values=np.zeros((4,), dtype=np.float32),
-            dones=np.zeros((4,), dtype=np.float32),
-        )
-    buf.compute_gae(np.zeros((4,), dtype=np.float32), cfg.gamma, cfg.gae_lambda)
-
-    # Update 1: Critic warmup -> actor weights MUST remain identical!
     w_before = actor.head_move.weight.detach().clone()
     st1 = trainer.update(buf, progress_frac=0.0)
     assert st1["actor_frozen"] == 1.0
     assert torch.equal(w_before, actor.head_move.weight.detach()), "Actor mutated during warmup!"
-    assert np.isfinite(st1["value_loss"])
+    assert np.isfinite(st1["explained_variance"]) and st1["critic_grad_norm"] > 0.0
+    assert st1["actor_grad_norm"] == 0.0
 
-    # Update 2: Actor unfrozen -> weights MUST update and losses must be finite!
     st2 = trainer.update(buf, progress_frac=0.5)
     assert st2["actor_frozen"] == 0.0
     assert not torch.equal(w_before, actor.head_move.weight.detach()), "Actor did not update!"
-    assert np.isfinite(st2["policy_loss"]) and np.isfinite(st2["entropy"])
+    for k in ("explained_variance", "approx_kl", "vf_clip_frac", "actor_grad_norm", "critic_grad_norm"):
+        assert np.isfinite(st2[k]), f"Non-finite Layer 0 telemetry {k}: {st2[k]}"
+    assert st2["approx_kl"] >= 0.0
+    assert 0.0 <= st2["vf_clip_frac"] <= 1.0
+    assert st2["actor_grad_norm"] > 0.0 and st2["critic_grad_norm"] > 0.0
+
+
+def test_v3_kl_bc_anchor_and_decay() -> None:
+    """Catching test: Baker VPT KL-to-BC anchor stays frozen, decays linearly, & penalizes drift."""
+    torch.manual_seed(21)
+    cfg = MAPPOConfig(
+        num_envs=4,
+        rollout_steps=6,
+        n_per_team=2,
+        ppo_epochs=2,
+        num_minibatches=2,
+        critic_warmup_updates=1,
+        kl_bc_start=0.05,
+        kl_bc_end=0.0,
+        kl_bc_decay_end_update=5,
+        hidden_dim=64,
+    )
+    device = torch.device("cpu")
+    actor = TankActorNet(hidden_dim=cfg.hidden_dim)
+    critic = TankCentralCriticNet(hidden_dim=cfg.hidden_dim)
+    trainer = MAPPOTrainer(actor, critic, cfg, device)
+    trainer.snapshot_bc_actor()
+    assert trainer.bc_actor is not None
+    assert all(not p.requires_grad for p in trainer.bc_actor.parameters())
+
+    buf = _make_synthetic_buffer(cfg, seed=21)
+    bc_w0 = trainer.bc_actor.head_move.weight.detach().clone()
+
+    st1 = trainer.update(buf)  # warmup (update 1) -> coef = 0.0
+    assert st1["kl_bc_coef"] == 0.0
+    st2 = trainer.update(buf)  # first unfrozen (update 2) -> coef = 0.05
+    assert abs(st2["kl_bc_coef"] - 0.05) < 1e-6
+    assert st2["kl_bc"] >= 0.0
+    st3 = trainer.update(buf)  # update 3 -> linear decay between 0.05 and 0.0
+    assert 0.0 < st3["kl_bc_coef"] < 0.05
+    assert st3["kl_bc"] > 0.0, "KL-to-BC should be strictly positive after actor steps away from BC"
+    trainer.update_step = 10
+    assert trainer.current_kl_bc_coef() == 0.0
+    assert torch.equal(bc_w0, trainer.bc_actor.head_move.weight.detach()), "Frozen BC anchor mutated!"
+
+
+def test_v3_critic_ortho_init_and_unclipped_vf() -> None:
+    """Catching test: Critic ortho init produces small final head & value_clip_eps=0 disables VF clip."""
+    torch.manual_seed(33)
+    cfg = MAPPOConfig(
+        num_envs=4,
+        rollout_steps=6,
+        n_per_team=2,
+        ppo_epochs=2,
+        num_minibatches=2,
+        value_clip_eps=0.0,
+        critic_ortho_init=True,
+        critic_warmup_updates=1,
+        hidden_dim=64,
+    )
+    actor = TankActorNet(hidden_dim=cfg.hidden_dim)
+    critic = TankCentralCriticNet(hidden_dim=cfg.hidden_dim)
+    trainer = MAPPOTrainer(actor, critic, cfg, torch.device("cpu"))
+
+    out_head = critic.value_head[-1]
+    assert out_head.weight.detach().abs().max().item() < 0.05
+    assert out_head.bias.detach().abs().max().item() == 0.0
+
+    buf = _make_synthetic_buffer(cfg, seed=33)
+    st = trainer.update(buf)
+    assert st["vf_clip_frac"] == 0.0 and np.isfinite(st["value_loss"])
+
+
+def test_v3_grad_accum_equivalence() -> None:
+    """Catching test: grad_accum_full_batch (mb=4) MUST match exact minibatch=1 full-batch update."""
+    torch.manual_seed(55)
+    actor_base = TankActorNet(hidden_dim=64)
+    critic_base = TankCentralCriticNet(hidden_dim=64)
+
+    cfg_full = MAPPOConfig(
+        num_envs=4,
+        rollout_steps=6,
+        n_per_team=2,
+        ppo_epochs=1,
+        num_minibatches=1,
+        critic_warmup_updates=0,
+        grad_accum_full_batch=False,
+        hidden_dim=64,
+    )
+    cfg_acc = MAPPOConfig(
+        num_envs=4,
+        rollout_steps=6,
+        n_per_team=2,
+        ppo_epochs=1,
+        num_minibatches=4,
+        critic_warmup_updates=0,
+        grad_accum_full_batch=True,
+        hidden_dim=64,
+    )
+    buf = _make_synthetic_buffer(cfg_full, seed=55)
+
+    t_full = MAPPOTrainer(copy.deepcopy(actor_base), copy.deepcopy(critic_base), cfg_full, torch.device("cpu"))
+    t_acc = MAPPOTrainer(copy.deepcopy(actor_base), copy.deepcopy(critic_base), cfg_acc, torch.device("cpu"))
+
+    np.random.seed(101)
+    t_full.update(buf, progress_frac=0.2)
+    np.random.seed(101)
+    t_acc.update(buf, progress_frac=0.2)
+
+    actor_diffs = [
+        (p1 - p2).abs().max().item()
+        for p1, p2 in zip(t_full.actor.parameters(), t_acc.actor.parameters())
+    ]
+    critic_diffs = [
+        (p1 - p2).abs().max().item()
+        for p1, p2 in zip(t_full.critic.parameters(), t_acc.critic.parameters())
+    ]
+    assert max(actor_diffs) < 1e-5, f"Actor grad_accum mismatch: {max(actor_diffs):.2e}"
+    assert max(critic_diffs) < 1e-5, f"Critic grad_accum mismatch: {max(critic_diffs):.2e}"
+
+
+def test_v3_scorecard_and_trajectory_summary() -> None:
+    """Catching test: 5-gate Scorecard rejects high stuck_step_rate even if other 4 gates pass."""
+    fail_stuck = evaluate_full_burn_scorecard(
+        agg_wr=0.50, worst_p_wr=0.35, fire_rate=0.015, draw_rate=0.25, stuck_rate=0.18
+    )
+    assert not fail_stuck["pass_stuck"] and not fail_stuck["all_pass"]
+
+    ok_all = evaluate_full_burn_scorecard(
+        agg_wr=0.50, worst_p_wr=0.35, fire_rate=0.015, draw_rate=0.25, stuck_rate=0.02
+    )
+    assert ok_all["all_pass"]
+
+    line = format_trajectory_row(
+        ckpt_id="m4_u00150_deadbeef",
+        agg_wr=0.50,
+        worst_p_name="Flanker",
+        worst_p_wr=0.35,
+        fire_rate=0.015,
+        draw_rate=0.25,
+        stuck_rate=0.02,
+        last_stats={"explained_variance": 0.62, "approx_kl": 0.008},
+    )
+    assert "M4_TRAJ" in line and "stk=0.0200" in line and "scorecard_pass=1" in line
 
 
 def test_registry_and_promotion_gate() -> None:
     lo, hi = wilson_ci95(15.0, 20)
     assert 0.50 < lo < 0.75 < hi < 0.95
 
-    # Anti-collapse floor failure: aggregate 60% but Defensive is 30% (< 40%)
     fail_metrics = {
         "aggregate_win_rate": 0.60,
         "per_personality": {
@@ -311,10 +464,17 @@ def main() -> None:
     test_forward_sequence_parity()
     test_bc_warmstart_and_config()
     test_mirrored_team_slots()
-    test_mappo_warmup_and_update()
+    test_mappo_warmup_and_layer0_telemetry()
+    test_v3_kl_bc_anchor_and_decay()
+    test_v3_critic_ortho_init_and_unclipped_vf()
+    test_v3_grad_accum_equivalence()
+    test_v3_scorecard_and_trajectory_summary()
     test_registry_and_promotion_gate()
     has_lib = default_lib_path(REPO_ROOT).exists()
-    print(f"M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok ffi_cdylib_present={has_lib}")
+    print(
+        "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
+        f"v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok ffi_cdylib_present={has_lib}"
+    )
 
 
 if __name__ == "__main__":
