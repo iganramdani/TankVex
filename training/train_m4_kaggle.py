@@ -917,7 +917,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--critic-lr", type=float, default=5e-4)
     p.add_argument("--entropy-start", type=float, default=0.01)
     p.add_argument("--entropy-end", type=float, default=0.003)
-    p.add_argument("--ff-weight", type=float, default=0.5)
+    p.add_argument("--ff-weight", type=float, default=1.0)
     p.add_argument("--draw-penalty", type=float, default=0.30)
     p.add_argument("--bc-steps", type=int, default=1536)
     p.add_argument("--bc-epochs", type=int, default=15)

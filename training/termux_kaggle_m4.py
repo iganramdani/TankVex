@@ -200,7 +200,7 @@ def _stage_and_arm_commands(args: argparse.Namespace) -> Tuple[Optional[Tuple[st
 
     base_v3 = (
         f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
-        f"--gamma {args.gamma} --bc-steps {args.bc_steps} --bc-epochs {args.bc_epochs} "
+        f"--gamma {args.gamma} --bc-steps 512 --bc-epochs 10 "
         "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0 "
         f"--draw-penalty {args.draw_penalty} "
         f"--actor-lr {args.actor_lr} --critic-lr {args.critic_lr} "
@@ -438,8 +438,8 @@ def main() -> None:
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--gamma", type=float, default=0.997)
-    p.add_argument("--bc-steps", type=int, default=1536)
-    p.add_argument("--bc-epochs", type=int, default=15)
+    p.add_argument("--bc-steps", type=int, default=512)
+    p.add_argument("--bc-epochs", type=int, default=10)
     p.add_argument("--draw-penalty", type=float, default=0.30)
     p.add_argument("--actor-lr", type=float, default=1e-4)
     p.add_argument("--critic-lr", type=float, default=5e-4)

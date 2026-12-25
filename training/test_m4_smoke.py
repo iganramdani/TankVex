@@ -977,6 +977,53 @@ def test_v3_4_mappo_alignment_and_bc_brawler_lock() -> None:
             assert "--kl-bc-start 0.05" in flat["arm_b_v3_klbc"]
 
 
+def test_v3_4_1_bc_recipe_lock_and_ff_manifest() -> None:
+    import inspect
+    import sys
+    from training.termux_kaggle_m4 import _execution_waves
+    from training.train_m4_kaggle import parse_args as train_parse_args
+
+    # 1) check_u00000_gate max_stuck stays locked at 0.25
+    assert inspect.signature(check_u00000_gate).parameters["max_stuck"].default == 0.25
+
+    # 2) cfg.ff_weight CLI default is 1.0 (consistent with MAPPO env reset ff_weight=1.0)
+    old_argv = sys.argv
+    try:
+        sys.argv = ["train_m4_kaggle.py"]
+        parsed = train_parse_args()
+        assert parsed.ff_weight == 1.0, f"Expected ff_weight=1.0, got {parsed.ff_weight}"
+    finally:
+        sys.argv = old_argv
+
+    # 3) smoke, dual-slot1, dual-slot2, train explicitly lock --bc-steps 512 --bc-epochs 10
+    for mode in ("smoke", "dual-slot1", "dual-slot2", "train"):
+        ns = argparse.Namespace(
+            mode=mode,
+            num_envs=32,
+            rollout_steps=256,
+            gamma=0.997,
+            bc_steps=1536,
+            bc_epochs=15,
+            draw_penalty=0.30,
+            actor_lr=1e-4,
+            critic_lr=5e-4,
+            entropy_start=0.01,
+            entropy_end=0.003,
+            warmup_updates=15,
+            total_updates=150,
+            eval_every=50,
+            eval_seeds=8,
+            no_fail_fast_gates=False,
+            dry_run=True,
+        )
+        waves = _execution_waves(ns)
+        flat = dict(arm for w in waves for arm in w)
+        for name, cmd in flat.items():
+            assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{mode}/{name} missing locked --bc-steps 512 --bc-epochs 10"
+            assert "--bc-personalities 1 " in cmd, f"{mode}/{name} missing --bc-personalities 1"
+            assert "--bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{mode}/{name} missing phase2/ff1.0"
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -996,6 +1043,7 @@ def main() -> None:
     test_v3_2_bc_personalities_and_eval_controls()
     test_v3_3_expert_floor_and_bc_coverage()
     test_v3_4_mappo_alignment_and_bc_brawler_lock()
+    test_v3_4_1_bc_recipe_lock_and_ff_manifest()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1011,7 +1059,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 
