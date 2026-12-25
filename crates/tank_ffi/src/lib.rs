@@ -414,10 +414,7 @@ pub unsafe extern "C" fn tank_ffi_get_layout(out_layout: *mut TankAbiLayout) -> 
 /// # Safety
 /// `out_handle` must be a valid, aligned, non-null pointer to receive the opaque handle.
 #[no_mangle]
-pub unsafe extern "C" fn tank_env_create(
-    map_id: u32,
-    out_handle: *mut *mut TankEnvHandle,
-) -> i32 {
+pub unsafe extern "C" fn tank_env_create(map_id: u32, out_handle: *mut *mut TankEnvHandle) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if out_handle.is_null() {
             return TANK_ERR_NULL_PTR;
@@ -509,10 +506,7 @@ pub unsafe extern "C" fn tank_env_reset(
             state.spawn_tank(0, cls, 150_000 + offset, 100_000, 16_384);
             state.spawn_tank(1, cls, 850_000 - offset, 900_000, 49_152);
         }
-        env.team_init_hp = [
-            team_hp_sum(&state, 0).max(1),
-            team_hp_sum(&state, 1).max(1),
-        ];
+        env.team_init_hp = [team_hp_sum(&state, 0).max(1), team_hp_sum(&state, 1).max(1)];
         env.state = state;
 
         let rc = export_obs_and_masks(env, &mut *out_obs);
