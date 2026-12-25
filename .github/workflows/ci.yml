@@ -1,4 +1,4 @@
-name: TankVex M1+M2+M3 CI
+name: TankVex M1+M2+M3+M4 CI
 
 on:
   push:
@@ -17,6 +17,8 @@ jobs:
           python3 tests/validate_map.py assets/maps/dust_valley_v1.json
           python3 tests/validate_map.py assets/maps/dust_valley_v1_var1.json
           python3 tests/validate_map.py assets/maps/dust_valley_v1_var2.json
+      - name: Verify M3+M4 Python syntax
+        run: python3 -m py_compile training/*.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

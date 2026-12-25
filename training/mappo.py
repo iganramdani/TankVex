@@ -1,0 +1,452 @@
+"""TankVex M4 CTDE MAPPO Trainer (Locked Contract).
+
+Implements:
+- Shared fog-safe GRU Actor (`TankActorNet`) + Training-only Centralized Critic (`TankCentralCriticNet`)
+- GAE (lambda=0.95, gamma=0.99 per 5 Hz decision step)
+- PPO clip (0.2), epochs (5-10, default 6), minibatch by envs (preserves GRU sequence continuity)
+- Linear entropy decay, value clipping + running return normalization, grad clip (0.5)
+- Curriculum transition Critic Warmup (actor frozen) + temporary actor LR scaling
+- Strict 4-head action masking and dead-tank gradient masking
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.distributions import Categorical
+
+from training.models import (
+    ACTION_MASK_DIM,
+    ALLY_TOKEN_DIM,
+    CRITIC_TOKEN_DIM,
+    ENEMY_TOKEN_DIM,
+    GLOBAL_DIM,
+    HEAD_DIMS,
+    MAX_ALLY_SLOTS,
+    MAX_ENEMY_SLOTS,
+    SELF_DIM,
+    TERRAIN_DIM,
+    TankActorNet,
+    TankCentralCriticNet,
+)
+
+
+@dataclass
+class MAPPOConfig:
+    num_envs: int = 16
+    rollout_steps: int = 128
+    n_per_team: int = 2
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip_eps: float = 0.2
+    value_clip_eps: float = 0.2
+    ppo_epochs: int = 6
+    num_minibatches: int = 4  # Split along env dimension to preserve GRU sequence
+    actor_lr: float = 3e-4
+    critic_lr: float = 5e-4
+    entropy_start: float = 0.03
+    entropy_end: float = 0.005
+    value_loss_coef: float = 0.5
+    max_grad_norm: float = 0.5
+    critic_warmup_updates: int = 5
+    post_warmup_actor_lr_scale: float = 0.5
+    post_warmup_updates: int = 10
+    hidden_dim: int = 128
+    seed: int = 42
+
+    def to_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+
+class RunningMeanStd:
+    """Welford running mean/variance normalizer for value target stabilization."""
+
+    def __init__(self, eps: float = 1e-4) -> None:
+        self.mean = 0.0
+        self.var = 1.0
+        self.count = eps
+
+    def update(self, x: np.ndarray) -> None:
+        flat = np.asarray(x, dtype=np.float64).ravel()
+        if flat.size == 0:
+            return
+        batch_mean = float(np.mean(flat))
+        batch_var = float(np.var(flat))
+        batch_count = float(flat.size)
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + (delta**2) * self.count * batch_count / tot_count
+        self.mean = new_mean
+        self.var = max(m2 / tot_count, 1e-6)
+        self.count = tot_count
+
+    @property
+    def std(self) -> float:
+        return float(np.sqrt(self.var + 1e-8))
+
+    def normalize(self, x: torch.Tensor) -> torch.Tensor:
+        return (x - self.mean) / self.std
+
+    def state_dict(self) -> Dict[str, float]:
+        return {"mean": self.mean, "var": self.var, "count": self.count}
+
+    def load_state_dict(self, d: Dict[str, float]) -> None:
+        self.mean = float(d["mean"])
+        self.var = float(d["var"])
+        self.count = float(d["count"])
+
+
+def multi_head_distributions(
+    logits: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    action_masks: torch.Tensor,
+) -> Tuple[Categorical, Categorical, Categorical, Categorical]:
+    masked = TankActorNet.apply_action_masks(logits, action_masks)
+    return (
+        Categorical(logits=masked[0]),
+        Categorical(logits=masked[1]),
+        Categorical(logits=masked[2]),
+        Categorical(logits=masked[3]),
+    )
+
+
+def sample_masked_actions(
+    actor: TankActorNet,
+    obs_batch: Dict[str, torch.Tensor],
+    h_in: torch.Tensor,
+    deterministic: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Runs actor forward over [B, ...] tank batch and returns (actions[B,4], logp[B], ent[B], h_out)."""
+    m_lg, s_lg, t_lg, f_lg, h_out = actor(
+        obs_batch["self_vec"],
+        obs_batch["terrain"],
+        obs_batch["ally_tokens"],
+        obs_batch["ally_mask"],
+        obs_batch["enemy_tokens"],
+        obs_batch["enemy_mask"],
+        obs_batch["global_vec"],
+        h_in,
+    )
+    dists = multi_head_distributions((m_lg, s_lg, t_lg, f_lg), obs_batch["action_masks"])
+    if deterministic:
+        acts = [d.probs.argmax(dim=-1) for d in dists]
+    else:
+        acts = [d.sample() for d in dists]
+    logp = sum(d.log_prob(a) for d, a in zip(dists, acts))
+    ent = sum(d.entropy() for d in dists)
+    actions = torch.stack(acts, dim=-1)  # [B, 4]
+    return actions, logp, ent, h_out
+
+
+class RolloutBuffer:
+    """Preallocated rollout buffer for Team-0 controlled tanks across E parallel envs."""
+
+    def __init__(self, steps: int, num_envs: int, n_agents: int, hidden_dim: int) -> None:
+        self.steps = steps
+        self.num_envs = num_envs
+        self.n_agents = n_agents
+        self.hidden_dim = hidden_dim
+        self.ptr = 0
+
+        self.self_vec = np.zeros((steps, num_envs, n_agents, SELF_DIM), dtype=np.float32)
+        self.terrain = np.zeros((steps, num_envs, n_agents, TERRAIN_DIM), dtype=np.float32)
+        self.ally_tokens = np.zeros(
+            (steps, num_envs, n_agents, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM), dtype=np.float32
+        )
+        self.ally_mask = np.zeros((steps, num_envs, n_agents, MAX_ALLY_SLOTS), dtype=np.float32)
+        self.enemy_tokens = np.zeros(
+            (steps, num_envs, n_agents, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM), dtype=np.float32
+        )
+        self.enemy_mask = np.zeros((steps, num_envs, n_agents, MAX_ENEMY_SLOTS), dtype=np.float32)
+        self.global_vec = np.zeros((steps, num_envs, n_agents, GLOBAL_DIM), dtype=np.float32)
+        self.action_masks = np.zeros((steps, num_envs, n_agents, ACTION_MASK_DIM), dtype=np.float32)
+        self.h_in = np.zeros((steps, num_envs, n_agents, hidden_dim), dtype=np.float32)
+        self.alive_mask = np.zeros((steps, num_envs, n_agents), dtype=np.float32)
+
+        self.critic_tokens = np.zeros((steps, num_envs, 20, CRITIC_TOKEN_DIM), dtype=np.float32)
+        self.critic_mask = np.zeros((steps, num_envs, 20), dtype=np.float32)
+        self.critic_global = np.zeros((steps, num_envs, GLOBAL_DIM), dtype=np.float32)
+
+        self.actions = np.zeros((steps, num_envs, n_agents, 4), dtype=np.int64)
+        self.logp = np.zeros((steps, num_envs, n_agents), dtype=np.float32)
+        self.rewards = np.zeros((steps, num_envs), dtype=np.float32)
+        self.r_win = np.zeros((steps, num_envs), dtype=np.float32)
+        self.r_hp = np.zeros((steps, num_envs), dtype=np.float32)
+        self.r_ff = np.zeros((steps, num_envs), dtype=np.float32)
+        self.values = np.zeros((steps, num_envs), dtype=np.float32)
+        self.dones = np.zeros((steps, num_envs), dtype=np.float32)
+
+        self.advantages = np.zeros((steps, num_envs), dtype=np.float32)
+        self.returns = np.zeros((steps, num_envs), dtype=np.float32)
+
+    def reset(self) -> None:
+        self.ptr = 0
+
+    def add(
+        self,
+        self_vec: np.ndarray,
+        terrain: np.ndarray,
+        ally_tokens: np.ndarray,
+        ally_mask: np.ndarray,
+        enemy_tokens: np.ndarray,
+        enemy_mask: np.ndarray,
+        global_vec: np.ndarray,
+        action_masks: np.ndarray,
+        h_in: np.ndarray,
+        critic_tokens: np.ndarray,
+        critic_mask: np.ndarray,
+        critic_global: np.ndarray,
+        actions: np.ndarray,
+        logp: np.ndarray,
+        r_win: np.ndarray,
+        r_hp: np.ndarray,
+        r_ff: np.ndarray,
+        values: np.ndarray,
+        dones: np.ndarray,
+    ) -> None:
+        t = self.ptr
+        self.self_vec[t] = self_vec
+        self.terrain[t] = terrain
+        self.ally_tokens[t] = ally_tokens
+        self.ally_mask[t] = ally_mask
+        self.enemy_tokens[t] = enemy_tokens
+        self.enemy_mask[t] = enemy_mask
+        self.global_vec[t] = global_vec
+        self.action_masks[t] = action_masks
+        self.h_in[t] = h_in
+        self.alive_mask[t] = self_vec[:, :, 11]
+
+        self.critic_tokens[t] = critic_tokens
+        self.critic_mask[t] = critic_mask
+        self.critic_global[t] = critic_global
+
+        self.actions[t] = actions
+        self.logp[t] = logp
+        self.r_win[t] = r_win
+        self.r_hp[t] = r_hp
+        self.r_ff[t] = r_ff
+        self.rewards[t] = r_win + r_hp + r_ff
+        self.values[t] = values
+        self.dones[t] = dones
+        self.ptr += 1
+
+    def compute_gae(self, last_values: np.ndarray, gamma: float, gae_lambda: float) -> None:
+        gae = np.zeros((self.num_envs,), dtype=np.float32)
+        for t in reversed(range(self.steps)):
+            next_non_terminal = 1.0 - self.dones[t]
+            next_val = last_values if t == self.steps - 1 else self.values[t + 1]
+            delta = self.rewards[t] + gamma * next_val * next_non_terminal - self.values[t]
+            gae = delta + gamma * gae_lambda * next_non_terminal * gae
+            self.advantages[t] = gae
+        self.returns = self.advantages + self.values
+
+
+class MAPPOTrainer:
+    """CTDE MAPPO optimizer with env-batched recurrent updates and critic warmup."""
+
+    def __init__(
+        self,
+        actor: TankActorNet,
+        critic: TankCentralCriticNet,
+        cfg: MAPPOConfig,
+        device: torch.device,
+    ) -> None:
+        self.actor = actor.to(device)
+        self.critic = critic.to(device)
+        self.cfg = cfg
+        self.device = device
+        self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=cfg.actor_lr, eps=1e-5)
+        self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=cfg.critic_lr, eps=1e-5)
+        self.ret_norm = RunningMeanStd()
+        self.update_step = 0
+
+    def current_entropy_coef(self, progress_frac: float) -> float:
+        p = float(np.clip(progress_frac, 0.0, 1.0))
+        return self.cfg.entropy_start + p * (self.cfg.entropy_end - self.cfg.entropy_start)
+
+    def _set_actor_lr(self, lr: float) -> None:
+        for pg in self.actor_opt.param_groups:
+            pg["lr"] = lr
+
+    def update(self, buf: RolloutBuffer, progress_frac: float = 0.0) -> Dict[str, float]:
+        self.update_step += 1
+        actor_frozen = self.update_step <= self.cfg.critic_warmup_updates
+        if not actor_frozen:
+            post_step = self.update_step - self.cfg.critic_warmup_updates
+            if post_step <= self.cfg.post_warmup_updates:
+                self._set_actor_lr(self.cfg.actor_lr * self.cfg.post_warmup_actor_lr_scale)
+            else:
+                self._set_actor_lr(self.cfg.actor_lr)
+
+        self.ret_norm.update(buf.returns)
+        ent_coef = self.current_entropy_coef(progress_frac)
+
+        # Normalize advantages globally across the rollout batch
+        adv_mean = float(np.mean(buf.advantages))
+        adv_std = float(np.std(buf.advantages) + 1e-8)
+        norm_adv_np = (buf.advantages - adv_mean) / adv_std
+
+        env_indices = np.arange(buf.num_envs)
+        mb_envs = max(1, buf.num_envs // max(1, self.cfg.num_minibatches))
+
+        policy_losses: List[float] = []
+        value_losses: List[float] = []
+        entropies: List[float] = []
+        clip_fracs: List[float] = []
+
+        for _ in range(self.cfg.ppo_epochs):
+            np.random.shuffle(env_indices)
+            for start in range(0, buf.num_envs, mb_envs):
+                e_idx = env_indices[start : start + mb_envs]
+                if e_idx.size == 0:
+                    continue
+                t_len = buf.steps
+                b_e = e_idx.size
+                n_a = buf.n_agents
+
+                # Critic minibatch [T * B_e, ...]
+                c_tok = torch.as_tensor(buf.critic_tokens[:, e_idx], device=self.device).reshape(
+                    t_len * b_e, 20, CRITIC_TOKEN_DIM
+                )
+                c_msk = torch.as_tensor(buf.critic_mask[:, e_idx], device=self.device).reshape(
+                    t_len * b_e, 20
+                )
+                c_glb = torch.as_tensor(buf.critic_global[:, e_idx], device=self.device).reshape(
+                    t_len * b_e, GLOBAL_DIM
+                )
+                old_val = torch.as_tensor(buf.values[:, e_idx], device=self.device).reshape(-1)
+                ret_t = torch.as_tensor(buf.returns[:, e_idx], device=self.device).reshape(-1)
+
+                pred_val = self.critic(c_tok, c_msk, c_glb).squeeze(-1)
+                ret_norm_t = self.ret_norm.normalize(ret_t)
+                old_val_norm = self.ret_norm.normalize(old_val)
+                pred_norm = self.ret_norm.normalize(pred_val)
+                pred_clipped = old_val_norm + torch.clamp(
+                    pred_norm - old_val_norm,
+                    -self.cfg.value_clip_eps,
+                    self.cfg.value_clip_eps,
+                )
+                v_loss_unclipped = (pred_norm - ret_norm_t) ** 2
+                v_loss_clipped = (pred_clipped - ret_norm_t) ** 2
+                v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
+
+                self.critic_opt.zero_grad(set_to_none=True)
+                (self.cfg.value_loss_coef * v_loss).backward()
+                nn.utils.clip_grad_norm_(self.critic.parameters(), self.cfg.max_grad_norm)
+                self.critic_opt.step()
+                value_losses.append(float(v_loss.item()))
+
+                if actor_frozen:
+                    continue
+
+                # Actor recurrent sequence rollout along T for selected envs
+                h = torch.as_tensor(buf.h_in[0, e_idx], device=self.device).reshape(
+                    b_e * n_a, buf.hidden_dim
+                )
+                dones_t = torch.as_tensor(buf.dones[:, e_idx], device=self.device)  # [T, B_e]
+                new_logps = []
+                new_ents = []
+                for t in range(t_len):
+                    if t > 0:
+                        keep = (1.0 - dones_t[t - 1]).unsqueeze(-1).repeat(1, n_a).reshape(-1, 1)
+                        h = h * keep
+                    s_v = torch.as_tensor(buf.self_vec[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, SELF_DIM
+                    )
+                    ter = torch.as_tensor(buf.terrain[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, TERRAIN_DIM
+                    )
+                    a_t = torch.as_tensor(buf.ally_tokens[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM
+                    )
+                    a_m = torch.as_tensor(buf.ally_mask[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, MAX_ALLY_SLOTS
+                    )
+                    e_t = torch.as_tensor(buf.enemy_tokens[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM
+                    )
+                    e_m = torch.as_tensor(buf.enemy_mask[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, MAX_ENEMY_SLOTS
+                    )
+                    g_v = torch.as_tensor(buf.global_vec[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, GLOBAL_DIM
+                    )
+                    am = torch.as_tensor(buf.action_masks[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, ACTION_MASK_DIM
+                    )
+                    act_t = torch.as_tensor(buf.actions[t, e_idx], device=self.device).reshape(
+                        b_e * n_a, 4
+                    )
+
+                    m_lg, s_lg, t_lg, f_lg, h = self.actor(s_v, ter, a_t, a_m, e_t, e_m, g_v, h)
+                    dists = multi_head_distributions((m_lg, s_lg, t_lg, f_lg), am)
+                    lp = sum(d.log_prob(act_t[:, hi]) for hi, d in enumerate(dists))
+                    en = sum(d.entropy() for d in dists)
+                    new_logps.append(lp.reshape(b_e, n_a))
+                    new_ents.append(en.reshape(b_e, n_a))
+
+                new_logp = torch.stack(new_logps, dim=0)  # [T, B_e, N_a]
+                new_ent = torch.stack(new_ents, dim=0)
+                old_logp = torch.as_tensor(buf.logp[:, e_idx], device=self.device)
+                alive = torch.as_tensor(buf.alive_mask[:, e_idx], device=self.device)
+                adv = torch.as_tensor(norm_adv_np[:, e_idx], device=self.device).unsqueeze(-1)
+
+                log_ratio = torch.clamp(new_logp - old_logp, -20.0, 20.0)
+                ratio = torch.exp(log_ratio)
+                surr1 = ratio * adv
+                surr2 = torch.clamp(ratio, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * adv
+
+                denom = alive.sum().clamp(min=1.0)
+                pg_loss = -(torch.min(surr1, surr2) * alive).sum() / denom
+                ent_loss = (new_ent * alive).sum() / denom
+                actor_loss = pg_loss - ent_coef * ent_loss
+
+                self.actor_opt.zero_grad(set_to_none=True)
+                actor_loss.backward()
+                nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.max_grad_norm)
+                self.actor_opt.step()
+
+                policy_losses.append(float(pg_loss.item()))
+                entropies.append(float(ent_loss.item()))
+                with torch.no_grad():
+                    cf = (((ratio - 1.0).abs() > self.cfg.clip_eps).float() * alive).sum() / denom
+                    clip_fracs.append(float(cf.item()))
+
+        return {
+            "update_step": float(self.update_step),
+            "actor_frozen": 1.0 if actor_frozen else 0.0,
+            "policy_loss": float(np.mean(policy_losses)) if policy_losses else 0.0,
+            "value_loss": float(np.mean(value_losses)) if value_losses else 0.0,
+            "entropy": float(np.mean(entropies)) if entropies else 0.0,
+            "entropy_coef": ent_coef,
+            "clip_frac": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
+            "r_win_mean": float(np.mean(buf.r_win)),
+            "r_hp_mean": float(np.mean(buf.r_hp)),
+            "r_ff_mean": float(np.mean(buf.r_ff)),
+            "r_total_mean": float(np.mean(buf.rewards)),
+        }
+
+    def state_dict(self) -> Dict[str, object]:
+        return {
+            "actor": self.actor.state_dict(),
+            "critic": self.critic.state_dict(),
+            "actor_opt": self.actor_opt.state_dict(),
+            "critic_opt": self.critic_opt.state_dict(),
+            "ret_norm": self.ret_norm.state_dict(),
+            "update_step": self.update_step,
+            "cfg": self.cfg.to_dict(),
+        }
+
+    def load_state_dict(self, ckpt: Dict[str, object]) -> None:
+        self.actor.load_state_dict(ckpt["actor"])
+        self.critic.load_state_dict(ckpt["critic"])
+        self.actor_opt.load_state_dict(ckpt["actor_opt"])
+        self.critic_opt.load_state_dict(ckpt["critic_opt"])
+        self.ret_norm.load_state_dict(ckpt["ret_norm"])
+        self.update_step = int(ckpt["update_step"])

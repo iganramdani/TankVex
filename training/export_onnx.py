@@ -18,6 +18,11 @@ import onnx
 import onnxruntime as ort
 import torch
 
+import sys as _sys
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_REPO_ROOT))
+
 from training.models import (
     ALLY_TOKEN_DIM,
     ENEMY_TOKEN_DIM,

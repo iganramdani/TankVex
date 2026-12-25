@@ -1,0 +1,339 @@
+"""TankVex M4 Reproducible Kaggle GPU T4 / Local CTDE MAPPO Training Runner.
+
+Features:
+- Fail-fast C ABI shared library check (builds `tank_ffi` if cargo is present; no silent fallback)
+- Heterogeneous 2v2 curriculum against 4 RuleBot personalities with mirrored sides
+- Decomposed reward logging (`r_win`, `r_hp`, `r_ff`, `r_total`)
+- Resume from immutable checkpoint (`--resume`)
+- Periodic 4-personality mini-gauntlet eval, immutable registry write, & ONNX actor export
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from training.env_ffi import (  # noqa: E402
+    EXPECTED_ABI_VERSION,
+    EXPECTED_OBS_SCHEMA_VERSION,
+    TankVexVecEnv,
+    default_lib_path,
+    detect_sim_commit,
+)
+from training.eval_gauntlet import (  # noqa: E402
+    HET_2V2_COMPS,
+    PERSONALITIES,
+    SEED_SUITE_VERSION,
+    evaluate_gauntlet,
+)
+from training.export_onnx import export_and_benchmark  # noqa: E402
+from training.mappo import (  # noqa: E402
+    MAPPOConfig,
+    MAPPOTrainer,
+    RolloutBuffer,
+    sample_masked_actions,
+)
+from training.models import TankActorNet, TankCentralCriticNet  # noqa: E402
+from training.registry import CheckpointRegistry, evaluate_promotion_gate  # noqa: E402
+
+
+def ensure_cdylib() -> Path:
+    lib = default_lib_path(REPO_ROOT)
+    if lib.exists():
+        return lib
+    print(f"[m4] {lib} not found; building tank_ffi release cdylib via cargo...")
+    res = subprocess.run(
+        ["cargo", "build", "--release", "-p", "tank_ffi"],
+        cwd=str(REPO_ROOT),
+        check=False,
+    )
+    if res.returncode != 0 or not lib.exists():
+        raise RuntimeError(
+            "Failed to build libtank_ffi shared library (no silent fallback allowed). "
+            "Ensure Rust toolchain is installed and run: cargo build --release -p tank_ffi"
+        )
+    return lib
+
+
+def resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_arg.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"Requested device '{device_arg}' but CUDA is unavailable (no silent CPU fallback)."
+        )
+    return torch.device(device_arg)
+
+
+def train_m4(args: argparse.Namespace) -> None:
+    ensure_cdylib()
+    device = resolve_device(args.device)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    cfg = MAPPOConfig(
+        num_envs=args.num_envs,
+        rollout_steps=args.rollout_steps,
+        n_per_team=args.n_per_team,
+        ppo_epochs=args.ppo_epochs,
+        num_minibatches=args.num_minibatches,
+        critic_warmup_updates=args.warmup_updates,
+        seed=args.seed,
+    )
+
+    actor = TankActorNet(hidden_dim=cfg.hidden_dim)
+    critic = TankCentralCriticNet(hidden_dim=cfg.hidden_dim)
+    trainer = MAPPOTrainer(actor, critic, cfg, device)
+
+    if args.resume is not None:
+        ckpt_path = Path(args.resume)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {ckpt_path}")
+        ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+        trainer.load_state_dict(ckpt)
+        print(f"[m4] Resumed from {ckpt_path} at update_step={trainer.update_step}")
+
+    registry = CheckpointRegistry(Path(args.registry_dir))
+    sim_commit = detect_sim_commit(REPO_ROOT)
+
+    vec = TankVexVecEnv(num_envs=cfg.num_envs)
+    buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
+    my_idx = np.arange(0, 2 * cfg.n_per_team, 2, dtype=np.int64)  # Team 0 slots
+
+    rng = np.random.default_rng(args.seed)
+    env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
+    seeds = [int(args.seed * 1000 + i) for i in range(cfg.num_envs)]
+    obs, _ = vec.reset(
+        seeds=seeds,
+        comp_mode=HET_2V2_COMPS[0][0],
+        n_per_team=cfg.n_per_team,
+        phase_id=1.0,
+        ff_weight=0.5,
+        opponent="rule_bot_4p_mix",
+    )
+    h_state = torch.zeros(
+        (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
+    )
+
+    try:
+        t_start = time.perf_counter()
+        for upd in range(1, args.total_updates + 1):
+            buf.reset()
+            trainer.actor.eval()
+            trainer.critic.eval()
+
+            for _ in range(cfg.rollout_steps):
+                # Slice Team 0 observations [E, N_a, ...]
+                s_vec = obs["self_vec"][:, my_idx]
+                ter = obs["terrain"][:, my_idx]
+                a_tok = obs["ally_tokens"][:, my_idx]
+                a_msk = obs["ally_mask"][:, my_idx].astype(np.float32)
+                e_tok = obs["enemy_tokens"][:, my_idx]
+                e_msk = obs["enemy_mask"][:, my_idx].astype(np.float32)
+                g_vec = obs["global_vec"][:, my_idx]
+                act_msk = obs["action_masks"][:, my_idx].astype(np.float32)
+
+                c_tok = obs["critic_tokens"]
+                c_msk = obs["critic_mask"].astype(np.float32)
+                c_glb = obs["global_vec"][:, 0]
+
+                h_in_np = h_state.detach().cpu().numpy()
+
+                with torch.no_grad():
+                    flat_obs = {
+                        "self_vec": torch.as_tensor(s_vec, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, -1
+                        ),
+                        "terrain": torch.as_tensor(ter, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, -1
+                        ),
+                        "ally_tokens": torch.as_tensor(a_tok, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, a_tok.shape[2], a_tok.shape[3]
+                        ),
+                        "ally_mask": torch.as_tensor(a_msk, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, -1
+                        ),
+                        "enemy_tokens": torch.as_tensor(e_tok, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, e_tok.shape[2], e_tok.shape[3]
+                        ),
+                        "enemy_mask": torch.as_tensor(e_msk, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, -1
+                        ),
+                        "global_vec": torch.as_tensor(g_vec, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, -1
+                        ),
+                        "action_masks": torch.as_tensor(act_msk, device=device).reshape(
+                            cfg.num_envs * cfg.n_per_team, -1
+                        ),
+                    }
+                    h_flat = h_state.reshape(cfg.num_envs * cfg.n_per_team, cfg.hidden_dim)
+                    act_t, logp_t, _, h_next = sample_masked_actions(
+                        trainer.actor, flat_obs, h_flat, deterministic=False
+                    )
+                    val_t = trainer.critic(
+                        torch.as_tensor(c_tok, device=device),
+                        torch.as_tensor(c_msk, device=device),
+                        torch.as_tensor(c_glb, device=device),
+                    ).squeeze(-1)
+
+                act_np = act_t.cpu().numpy().reshape(cfg.num_envs, cfg.n_per_team, 4)
+                logp_np = logp_t.cpu().numpy().reshape(cfg.num_envs, cfg.n_per_team)
+                val_np = val_t.cpu().numpy()
+                h_state = h_next.reshape(cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
+
+                # Fill opponent (Team 1) via rotating 4 RuleBot personalities
+                full_actions = np.zeros((cfg.num_envs, 20, 4), dtype=np.uint8)
+                for ei, env in enumerate(vec.envs):
+                    rb = env.rule_bot_actions(personality_mode=env_personalities[ei])
+                    full_actions[ei] = rb
+                    full_actions[ei, my_idx] = act_np[ei].astype(np.uint8)
+
+                next_obs, rew, dones, _ = vec.step(full_actions, ticks_per_step=6)
+
+                # Team-0 shared rewards (slot 0 is always Team 0)
+                buf.add(
+                    self_vec=s_vec,
+                    terrain=ter,
+                    ally_tokens=a_tok,
+                    ally_mask=a_msk,
+                    enemy_tokens=e_tok,
+                    enemy_mask=e_msk,
+                    global_vec=g_vec,
+                    action_masks=act_msk,
+                    h_in=h_in_np,
+                    critic_tokens=c_tok,
+                    critic_mask=c_msk,
+                    critic_global=c_glb,
+                    actions=act_np,
+                    logp=logp_np,
+                    r_win=rew["r_win"][:, 0],
+                    r_hp=rew["r_hp"][:, 0],
+                    r_ff=rew["r_ff"][:, 0],
+                    values=val_np,
+                    dones=dones.astype(np.float32),
+                )
+
+                # Auto-reset finished envs with heterogeneous 2v2 rotation
+                for ei in range(cfg.num_envs):
+                    if dones[ei]:
+                        h_state[ei].zero_()
+                        env_personalities[ei] = int(rng.integers(1, 5))
+                        comp_mode = HET_2V2_COMPS[int(rng.integers(0, len(HET_2V2_COMPS)))][0]
+                        new_seed = int(rng.integers(1, 2**31 - 1))
+                        reset_ob, _ = vec.envs[ei].reset(
+                            seed=new_seed,
+                            map_id=int(rng.integers(0, 3)),
+                            comp_mode=comp_mode,
+                            n_per_team=cfg.n_per_team,
+                            phase_id=1.0,
+                            ff_weight=0.5,
+                            opponent=f"rule_bot_{env_personalities[ei]}",
+                        )
+                        for k in next_obs:
+                            next_obs[k][ei] = reset_ob[k]
+                obs = next_obs
+
+            with torch.no_grad():
+                last_val = (
+                    trainer.critic(
+                        torch.as_tensor(obs["critic_tokens"], device=device),
+                        torch.as_tensor(obs["critic_mask"], dtype=torch.float32, device=device),
+                        torch.as_tensor(obs["global_vec"][:, 0], device=device),
+                    )
+                    .squeeze(-1)
+                    .cpu()
+                    .numpy()
+                )
+            buf.compute_gae(last_val, cfg.gamma, cfg.gae_lambda)
+
+            trainer.actor.train()
+            trainer.critic.train()
+            stats = trainer.update(buf, progress_frac=upd / max(1, args.total_updates))
+            elapsed = time.perf_counter() - t_start
+            print(
+                f"M4_UPDATE step={int(stats['update_step'])} frozen={int(stats['actor_frozen'])} "
+                f"pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
+                f"ent={stats['entropy']:.3f} r_win={stats['r_win_mean']:.4f} "
+                f"r_hp={stats['r_hp_mean']:.4f} r_ff={stats['r_ff_mean']:.4f} "
+                f"elapsed_s={elapsed:.1f}"
+            )
+
+            if upd % args.eval_every == 0 or upd == args.total_updates:
+                prev_champ: Optional[TankActorNet] = None
+                champ_path = registry.latest_champion_weights()
+                if champ_path is not None:
+                    prev_champ = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
+                    c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
+                    prev_champ.load_state_dict(c_state["actor"])
+
+                metrics, audit, replays = evaluate_gauntlet(
+                    actor=trainer.actor,
+                    device=device,
+                    seeds=tuple(range(1001, 1001 + args.eval_seeds)),
+                    n_per_team=cfg.n_per_team,
+                    opponent_actor=prev_champ,
+                )
+                gate = evaluate_promotion_gate(
+                    metrics,
+                    prev_champion_wr=metrics["vs_prev_champion_win_rate"],
+                )
+                ckpt_id = f"m4_u{int(stats['update_step']):05d}_{sim_commit}"
+                manifest_path = registry.register(
+                    ckpt_id=ckpt_id,
+                    trainer_state=trainer.state_dict(),
+                    sim_commit=sim_commit,
+                    abi_version=EXPECTED_ABI_VERSION,
+                    obs_schema_version=EXPECTED_OBS_SCHEMA_VERSION,
+                    config=cfg.to_dict(),
+                    seed_suite_version=SEED_SUITE_VERSION,
+                    opponent_pool=list(PERSONALITIES.keys()),
+                    gauntlet_metrics=metrics,
+                    behavior_audit=audit,
+                    replay_samples=replays,
+                    promotion_gate=gate,
+                )
+                print(
+                    f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
+                    f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
+                    f"promoted={gate['promoted']} manifest={manifest_path}"
+                )
+                if gate["promoted"] and args.export_onnx_on_promote:
+                    onnx_out = manifest_path.parent / "tank_actor_b20_fp32.onnx"
+                    export_and_benchmark(onnx_out, batch_size=20, hidden_dim=cfg.hidden_dim)
+    finally:
+        vec.close()
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="TankVex M4 CTDE MAPPO Kaggle T4 Runner")
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument("--num-envs", type=int, default=16)
+    p.add_argument("--rollout-steps", type=int, default=128)
+    p.add_argument("--n-per-team", type=int, default=2)
+    p.add_argument("--ppo-epochs", type=int, default=6)
+    p.add_argument("--num-minibatches", type=int, default=4)
+    p.add_argument("--warmup-updates", type=int, default=5)
+    p.add_argument("--total-updates", type=int, default=200)
+    p.add_argument("--eval-every", type=int, default=25)
+    p.add_argument("--eval-seeds", type=int, default=4)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--registry-dir", type=str, default="checkpoints/m4_registry")
+    p.add_argument("--resume", type=str, default=None)
+    p.add_argument("--export-onnx-on-promote", action="store_true")
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    train_m4(parse_args())
