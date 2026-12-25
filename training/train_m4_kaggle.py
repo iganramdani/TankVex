@@ -38,7 +38,6 @@ from training.eval_gauntlet import (  # noqa: E402
     SEED_SUITE_VERSION,
     evaluate_gauntlet,
 )
-from training.export_onnx import export_and_benchmark  # noqa: E402
 from training.mappo import (  # noqa: E402
     MAPPOConfig,
     MAPPOTrainer,
@@ -262,12 +261,15 @@ def train_m4(args: argparse.Namespace) -> None:
             trainer.critic.train()
             stats = trainer.update(buf, progress_frac=upd / max(1, args.total_updates))
             elapsed = time.perf_counter() - t_start
+            total_env_steps = upd * cfg.num_envs * cfg.rollout_steps
+            env_steps_per_s = total_env_steps / max(elapsed, 1e-6)
             print(
                 f"M4_UPDATE step={int(stats['update_step'])} frozen={int(stats['actor_frozen'])} "
                 f"pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
                 f"ent={stats['entropy']:.3f} r_win={stats['r_win_mean']:.4f} "
                 f"r_hp={stats['r_hp_mean']:.4f} r_ff={stats['r_ff_mean']:.4f} "
-                f"elapsed_s={elapsed:.1f}"
+                f"env_steps_s={env_steps_per_s:.1f} elapsed_s={elapsed:.1f}",
+                flush=True,
             )
 
             if upd % args.eval_every == 0 or upd == args.total_updates:
@@ -310,6 +312,8 @@ def train_m4(args: argparse.Namespace) -> None:
                     f"promoted={gate['promoted']} manifest={manifest_path}"
                 )
                 if gate["promoted"] and args.export_onnx_on_promote:
+                    from training.export_onnx import export_and_benchmark
+
                     onnx_out = manifest_path.parent / "tank_actor_b20_fp32.onnx"
                     export_and_benchmark(onnx_out, batch_size=20, hidden_dim=cfg.hidden_dim)
     finally:
