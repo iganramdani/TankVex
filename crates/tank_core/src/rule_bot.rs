@@ -72,8 +72,7 @@ pub fn decide_action(
             let ey = state.enemy_last_y_mm[my_team][i];
             let dist = distance_mm(mx, my, ex, ey);
             let vis = state.enemy_visible[my_team][i];
-            if best_slot
-                .is_none_or(|(_, _, bd, bvis)| (vis && !bvis) || (vis == bvis && dist < bd))
+            if best_slot.is_none_or(|(_, _, bd, bvis)| (vis && !bvis) || (vis == bvis && dist < bd))
             {
                 best_slot = Some((slot, i, dist, vis));
             }
