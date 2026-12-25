@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 #define TANK_FFI_ABI_VERSION 1u
-#define TANK_OBS_SCHEMA_VERSION 11u
+#define TANK_OBS_SCHEMA_VERSION 12u
 
 #define TANK_MAX_TANKS 20u
 #define TANK_DECISION_INTERVAL_TICKS 6u

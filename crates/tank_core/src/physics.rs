@@ -91,6 +91,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             }
         } else {
             state.speed_mm_s[i] = 0;
+            state.stuck_ticks[i] = 0;
         }
 
         // Turret slew toward target_slot using ONLY team fog-of-war / last-known memory (no omniscient leak)

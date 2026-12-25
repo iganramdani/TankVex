@@ -22,7 +22,7 @@ use tank_core::rule_bot::{decide_action, RuleBotPersonality};
 use tank_core::state::{WorldState, MAX_TANKS};
 
 pub const TANK_FFI_ABI_VERSION: u32 = 1;
-pub const TANK_OBS_SCHEMA_VERSION: u32 = 11;
+pub const TANK_OBS_SCHEMA_VERSION: u32 = 12;
 pub const TANK_DECISION_INTERVAL_TICKS: u32 = 6;
 pub const TANK_MAX_MATCH_TICKS: u32 = 14_400;
 pub const TANK_CRITIC_TOKEN_DIM: usize = 20;

@@ -172,7 +172,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
         assert_eq!(hash, 0x8547_850f_a7d6_d50b);
 
-        // 2. RuleBot 4-personality 5 Hz 14,400-tick exact hash parity (0xc584e2a66eb5dd42)
+        // 2. RuleBot 4-personality 5 Hz 14,400-tick exact hash parity (0x8907b5eccba41077)
         let mut obs2 = bufs.obs_mut();
         assert_eq!(
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs2, &mut info),
@@ -200,7 +200,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
             );
         }
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0xc584_e2a6_6eb5_dd42);
+        assert_eq!(hash, 0x8907_b5ec_cba4_1077);
 
         assert_eq!(tank_env_destroy(handle), TANK_OK);
     }

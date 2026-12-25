@@ -373,6 +373,7 @@ for reg_dir in sorted(pathlib.Path("/kaggle/working").glob("m4_*")):
         "worst_p_wr": pg.get("worst_personality_win_rate"),
         "fire": ba.get("fire_utilization_rate"),
         "stuck": ba.get("stuck_step_rate"),
+        "active_stuck": ba.get("active_stuck_step_rate"),
         "ammo0": ba.get("disabled_by_ammo_count"),
         "actor_mode": gm.get("eval_actor_mode"),
         "eval_det": gm.get("eval_deterministic"),

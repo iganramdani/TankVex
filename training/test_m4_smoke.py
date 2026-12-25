@@ -720,6 +720,8 @@ def test_v3_1_live_ffi_bc_and_mappo() -> None:
         assert rb_metrics["eval_actor_mode"] == "rule_bot_1"
         assert 0.0 <= rb_metrics["aggregate_win_rate"] <= 1.0
         assert 0.0 <= rb_audit["stuck_step_rate"] <= 1.0
+        assert "active_stuck_step_rate" in rb_audit
+        assert 0.0 <= rb_audit["active_stuck_step_rate"] <= rb_audit["stuck_step_rate"] <= 1.0
     finally:
         vec.close()
 
@@ -787,8 +789,11 @@ def test_v3_2_bc_personalities_and_eval_controls() -> None:
     assert "--eval-phase-id 1.0 --eval-ff-weight 0.5" in cmd_map["diag_ctrl_phase1_ff05"]
     assert "--load-bc-ckpt" in cmd_map["diag_ctrl_phase1_ff05"]
 
+    from training.env_ffi import EXPECTED_OBS_SCHEMA_VERSION
+    assert EXPECTED_OBS_SCHEMA_VERSION == 12, f"Expected v1.2 (12), got {EXPECTED_OBS_SCHEMA_VERSION}"
     remote_code = build_remote_script(ns)
     ast.parse(remote_code)
+    assert '"active_stuck": ba.get("active_stuck_step_rate")' in remote_code
     assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 

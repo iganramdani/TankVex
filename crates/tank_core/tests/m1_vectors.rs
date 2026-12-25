@@ -392,3 +392,81 @@ fn test_m2_all_four_rule_bot_personalities_complete_without_collapse() {
         );
     }
 }
+
+#[test]
+fn test_stuck_ticks_semantics_reset_on_stop_and_track_disabled() {
+    use tank_core::observation::{build_observation, TankObservation};
+    let map = MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json"))
+        .expect("map");
+    let mut s = WorldState::new(77);
+    // Spawn two tanks nose-to-nose so tank 0 is immediately blocked when driving forward (hull=0 -> +X)
+    s.spawn_tank(0, TankClass::Heavy, 200_000, 200_000, 0);
+    s.spawn_tank(0, TankClass::Heavy, 206_000, 200_000, 0);
+
+    let push_acts = [
+        TankAction {
+            move_dir: 0,
+            speed_level: 2,
+            target_slot: 10,
+            fire_cmd: 0,
+        },
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 10,
+            fire_cmd: 0,
+        },
+    ];
+    for _ in 0..30 {
+        step_world(&mut s, &map, &push_acts);
+    }
+    assert!(
+        s.stuck_ticks[0] >= 25,
+        "Expected attempted blocked movement to accumulate stuck_ticks, got {}",
+        s.stuck_ticks[0]
+    );
+    let mut obs = TankObservation::default();
+    build_observation(&s, &map, 0, 2.0, 1.0, &mut obs);
+    assert!(
+        obs.self_vec[16] > 0.5,
+        "Expected sv[16] > 0.5 while actively stuck"
+    );
+
+    // Intentional stop (move_dir == 8) must reset stuck_ticks and sv[16] immediately
+    let stop_acts = [
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 10,
+            fire_cmd: 0,
+        },
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 10,
+            fire_cmd: 0,
+        },
+    ];
+    step_world(&mut s, &map, &stop_acts);
+    assert_eq!(
+        s.stuck_ticks[0], 0,
+        "Intentional stop must reset stuck_ticks"
+    );
+    build_observation(&s, &map, 0, 2.0, 1.0, &mut obs);
+    assert_eq!(
+        obs.self_vec[16], 0.0,
+        "sv[16] must be 0.0 after intentional stop"
+    );
+
+    // Re-accumulate stuck_ticks, then disable tracks -> must reset stuck_ticks to 0
+    for _ in 0..25 {
+        step_world(&mut s, &map, &push_acts);
+    }
+    assert!(s.stuck_ticks[0] >= 20);
+    s.track_hp[0] = 0;
+    step_world(&mut s, &map, &push_acts);
+    assert_eq!(
+        s.stuck_ticks[0], 0,
+        "Track-disabled tank not attempting valid movement must reset stuck_ticks"
+    );
+}

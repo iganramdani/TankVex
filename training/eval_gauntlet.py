@@ -147,6 +147,7 @@ def run_mirrored_match(
     fire_cmd_steps = 0
     fire_legal_steps = 0
     stuck_steps = 0
+    active_stuck_steps = 0
     alive_tank_steps = 0
     disabled_by_ammo_tanks = 0
     class_survival_steps = {c: 0 for c in CLASS_NAMES}
@@ -182,6 +183,8 @@ def run_mirrored_match(
                     fire_cmd_steps += 1
                 if sv[16] > 0.5:
                     stuck_steps += 1
+                    if my_act_np[local_k, 0] < 8:
+                        active_stuck_steps += 1
 
         obs, _, done, info = env.step(actions, ticks_per_step=6)
         if done:
@@ -213,6 +216,7 @@ def run_mirrored_match(
         "fire_cmd_steps": fire_cmd_steps,
         "fire_legal_steps": fire_legal_steps,
         "stuck_steps": stuck_steps,
+        "active_stuck_steps": active_stuck_steps,
         "alive_tank_steps": alive_tank_steps,
         "disabled_by_ammo_tanks": disabled_by_ammo_tanks,
         "class_survival_steps": class_survival_steps,
@@ -280,6 +284,7 @@ def _run_batched_matches(
     fire_cmd = [0] * m
     fire_legal = [0] * m
     stuck = [0] * m
+    active_stuck = [0] * m
     alive_steps = [0] * m
     cls_surv = [{c: 0 for c in CLASS_NAMES} for _ in range(m)]
     cls_tot = [{c: 0 for c in CLASS_NAMES} for _ in range(m)]
@@ -350,6 +355,8 @@ def _run_batched_matches(
                         fire_cmd[i] += 1
                     if sv[16] > 0.5:
                         stuck[i] += 1
+                        if slot_my_act[local_k, 0] < 8:
+                            active_stuck[i] += 1
 
             next_ob, _, done, info = vec.envs[i].step(actions, ticks_per_step=6)
             obs_list[i] = next_ob
@@ -392,6 +399,7 @@ def _run_batched_matches(
                 "fire_cmd_steps": fire_cmd[i],
                 "fire_legal_steps": fire_legal[i],
                 "stuck_steps": stuck[i],
+                "active_stuck_steps": active_stuck[i],
                 "alive_tank_steps": alive_steps[i],
                 "disabled_by_ammo_tanks": disabled_by_ammo_tanks,
                 "class_survival_steps": cls_surv[i],
@@ -476,6 +484,7 @@ def evaluate_gauntlet(
     tot_fire_cmd = 0
     tot_fire_legal = 0
     tot_stuck = 0
+    tot_active_stuck = 0
     tot_alive_steps = 0
     tot_ammo0_disabled = 0
     cls_surv = {c: 0 for c in CLASS_NAMES}
@@ -506,6 +515,7 @@ def evaluate_gauntlet(
                 tot_fire_cmd += res["fire_cmd_steps"]
                 tot_fire_legal += res["fire_legal_steps"]
                 tot_stuck += res["stuck_steps"]
+                tot_active_stuck += res["active_stuck_steps"]
                 tot_alive_steps += res["alive_tank_steps"]
                 tot_ammo0_disabled += res["disabled_by_ammo_tanks"]
                 for c in CLASS_NAMES:
@@ -589,6 +599,7 @@ def evaluate_gauntlet(
     behavior_audit = {
         "fire_utilization_rate": tot_fire_cmd / max(1, tot_fire_legal),
         "stuck_step_rate": tot_stuck / max(1, tot_alive_steps),
+        "active_stuck_step_rate": tot_active_stuck / max(1, tot_alive_steps),
         "disabled_by_ammo_count": tot_ammo0_disabled,
         "per_class_survival_frac": {
             c: (cls_surv[c] / cls_tot[c]) if cls_tot[c] > 0 else None for c in CLASS_NAMES

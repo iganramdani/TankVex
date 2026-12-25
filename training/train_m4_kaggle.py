@@ -478,6 +478,7 @@ def run_and_register_gauntlet(
         promotion_gate=gate,
     )
     stuck_rate = float(audit.get("stuck_step_rate", 0.0))
+    active_stuck_rate = float(audit.get("active_stuck_step_rate", stuck_rate))
     traj_line = format_trajectory_row(
         ckpt_id=ckpt_id,
         agg_wr=float(metrics["aggregate_win_rate"]),
@@ -493,7 +494,7 @@ def run_and_register_gauntlet(
         f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
         f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
         f"fire={audit['fire_utilization_rate']:.4f} draw={metrics['draw_rate']:.3f} "
-        f"stk={stuck_rate:.4f} eval_det={int(eval_det)} eval_ph={eval_ph:.1f} eval_ff={eval_ff:.1f} "
+        f"stk={stuck_rate:.4f} astk={active_stuck_rate:.4f} eval_det={int(eval_det)} eval_ph={eval_ph:.1f} eval_ff={eval_ff:.1f} "
         f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
         f"manifest={manifest_path}",
         flush=True,
