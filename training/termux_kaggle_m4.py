@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-Python stdlib Termux launcher & live-telemetry poller for TankVex M4 on Kaggle GPU T4 x2 (v3.1).
+"""Pure-Python stdlib Termux launcher & live-telemetry poller for TankVex M4 on Kaggle GPU T4 x2 (v3.2).
 
 Permanent rules:
 - ZERO auto-repush: pushes strictly ONCE and polls until completion.
@@ -7,10 +7,11 @@ Permanent rules:
 - Decoupled Stage A (BC + u00000 gate) -> Stage B (parallel T4 x2 MAPPO arms with --fail-fast-gates).
 
 Modes:
-- smoke      : ~2-min verification (real 512-step/10-ep BC + u00000 + 4 MAPPO updates + u0004 eval)
-- dual-slot1 : Stage A BC -> Parallel T4 x2 (arm_a_v3_ctrl Control + arm_b_v3_klbc Baker VPT KL-to-BC)
-- dual-slot2 : Stage A BC -> Parallel T4 x2 (arm_c_v3_critic Ortho+Unclipped VF + arm_d_v3_gradacc Full-Batch)
-- train      : Custom single-GPU run
+- smoke       : ~2-min verification (real 512-step/10-ep BC + u00000 + 4 MAPPO updates + u0004 eval)
+- bc-ablation : ~2.5-min BC-only ablation (3 main demo-distribution arms + 2 isolated eval diagnostic controls)
+- dual-slot1  : Stage A BC -> Parallel T4 x2 (arm_a_v3_ctrl Control + arm_b_v3_klbc Baker VPT KL-to-BC)
+- dual-slot2  : Stage A BC -> Parallel T4 x2 (arm_c_v3_critic Ortho+Unclipped VF + arm_d_v3_gradacc Full-Batch)
+- train       : Custom single-GPU run
 """
 
 from __future__ import annotations
@@ -74,6 +75,64 @@ def kaggle_req(
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"HTTP {exc.code} on {path}: {err_body}") from exc
+
+
+def _execution_waves(args: argparse.Namespace) -> List[List[Tuple[str, str]]]:
+    if args.mode == "bc-ablation":
+        bc_base = (
+            "--seed 42 --bc-seed 7001 --num-envs 32 --rollout-steps 64 --gamma 0.997 "
+            "--bc-steps 512 --bc-epochs 10 --draw-penalty 0.30 "
+            "--eval-seeds 4 --eval-batch-size 16 --bc-only"
+        )
+        ckpt_4p = "/kaggle/working/bc_ablation_4p.pt"
+        return [
+            # Wave 1 (Main BC arms: 4p baseline + Brawler-only, official deterministic phase2 eval)
+            [
+                (
+                    "bc_arm_4p",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 {bc_base} "
+                    f"--bc-personalities 1,2,3,4 --save-bc-ckpt {ckpt_4p} "
+                    "--registry-dir /kaggle/working/m4_bc_arm_4p",
+                ),
+                (
+                    "bc_arm_brawler",
+                    f"python3 training/train_m4_kaggle.py --device cuda:1 {bc_base} "
+                    "--bc-personalities 1 "
+                    "--registry-dir /kaggle/working/m4_bc_arm_brawler",
+                ),
+            ],
+            # Wave 2 (Main BC arm: Brawler+Flanker + Separate Diagnostic Control 1: stochastic eval on 4p ckpt)
+            [
+                (
+                    "bc_arm_brawler_flanker",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 {bc_base} "
+                    "--bc-personalities 1,2 "
+                    "--registry-dir /kaggle/working/m4_bc_arm_brawler_flanker",
+                ),
+                (
+                    "diag_ctrl_stochastic",
+                    f"python3 training/train_m4_kaggle.py --device cuda:1 {bc_base} "
+                    f"--load-bc-ckpt {ckpt_4p} --eval-stochastic "
+                    "--registry-dir /kaggle/working/m4_diag_ctrl_stochastic",
+                ),
+            ],
+            # Wave 3 (Separate Diagnostic Control 2: phase_id=1.0, ff_weight=0.5 eval on 4p ckpt)
+            [
+                (
+                    "diag_ctrl_phase1_ff05",
+                    f"python3 training/train_m4_kaggle.py --device cuda:0 {bc_base} "
+                    f"--load-bc-ckpt {ckpt_4p} --eval-phase-id 1.0 --eval-ff-weight 0.5 "
+                    "--registry-dir /kaggle/working/m4_diag_ctrl_phase1_ff05",
+                ),
+            ],
+        ]
+    bc_stage, arms = _stage_and_arm_commands(args)
+    waves: List[List[Tuple[str, str]]] = []
+    if bc_stage is not None:
+        waves.append([bc_stage])
+    if arms:
+        waves.append(arms)
+    return waves
 
 
 def _stage_and_arm_commands(args: argparse.Namespace) -> Tuple[Optional[Tuple[str, str]], List[Tuple[str, str]]]:
@@ -172,9 +231,8 @@ def _stage_and_arm_commands(args: argparse.Namespace) -> Tuple[Optional[Tuple[st
 
 
 def build_remote_script(args: argparse.Namespace) -> str:
-    bc_stage, arms = _stage_and_arm_commands(args)
-    bc_stage_json = json.dumps(bc_stage)
-    arms_json = json.dumps(arms)
+    waves = _execution_waves(args)
+    waves_json = json.dumps(waves)
     return f'''import json, os, pathlib, shutil, subprocess, sys, time
 
 def run(cmd, cwd=None, env=None):
@@ -202,56 +260,45 @@ run("cargo build --release -p tank_ffi", cwd=str(repo_dir), env=env)
 run("python3 training/test_m3_parity.py", cwd=str(repo_dir), env=env)
 run("python3 training/test_m4_smoke.py --require-live-ffi", cwd=str(repo_dir), env=env)
 
-bc_stage = json.loads({bc_stage_json!r})
-arms = json.loads({arms_json!r})
+waves = json.loads({waves_json!r})
 t_train = time.perf_counter()
 arm_logs = []
 
-if bc_stage is not None:
-    st_name, st_cmd = bc_stage
-    st_log = pathlib.Path(f"/kaggle/working/{{st_name}}.log")
-    print(f"\\n=== STAGE_A {{st_name}} ===", flush=True)
-    print(f">>> {{st_cmd}}", flush=True)
-    with open(st_log, "w", encoding="utf-8") as fh:
-        r = subprocess.run(st_cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
-    st_txt = st_log.read_text(encoding="utf-8", errors="replace")
-    print(st_txt[-2500:], flush=True)
-    arm_logs.append((st_name, st_log))
-    if r.returncode != 0:
-        print(f"M4_FAIL_FAST_ABORT stage=STAGE_A exit={{r.returncode}}", flush=True)
-        sys.exit(r.returncode)
-
-if len(arms) == 1:
-    name, cmd = arms[0]
-    log_p = pathlib.Path(f"/kaggle/working/{{name}}.log")
-    print(f"\\n>>> [SINGLE {{name}}] {{cmd}}", flush=True)
-    with open(log_p, "w", encoding="utf-8") as fh:
-        r = subprocess.run(cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
-    txt = log_p.read_text(encoding="utf-8", errors="replace")
-    print(txt[-2500:], flush=True)
-    if r.returncode != 0:
-        sys.exit(r.returncode)
-    arm_logs.append((name, log_p))
-else:
-    procs = []
-    for name, cmd in arms:
+for wi, wave in enumerate(waves, start=1):
+    if len(wave) == 1:
+        name, cmd = wave[0]
         log_p = pathlib.Path(f"/kaggle/working/{{name}}.log")
-        print(f"\\n>>> [PARALLEL {{name}}] {{cmd}}", flush=True)
-        fh = open(log_p, "w", encoding="utf-8")
-        p = subprocess.Popen(cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
-        procs.append((name, p, fh, log_p))
-    rc_fail = 0
-    for name, p, fh, log_p in procs:
-        rc = p.wait()
-        fh.close()
-        print(f"\\n=== ARM {{name}} EXIT={{rc}} ===", flush=True)
+        print(f"\\n=== STAGE_W{{wi}} {{name}} ===", flush=True)
+        print(f">>> [SINGLE {{name}}] {{cmd}}", flush=True)
+        with open(log_p, "w", encoding="utf-8") as fh:
+            r = subprocess.run(cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
         txt = log_p.read_text(encoding="utf-8", errors="replace")
-        print(txt[-1800:], flush=True)
+        print(txt[-2000:], flush=True)
         arm_logs.append((name, log_p))
-        if rc != 0:
-            rc_fail = rc
-    if rc_fail != 0:
-        sys.exit(rc_fail)
+        if r.returncode != 0:
+            print(f"M4_FAIL_FAST_ABORT stage=W{{wi}}_{{name}} exit={{r.returncode}}", flush=True)
+            sys.exit(r.returncode)
+    else:
+        procs = []
+        print(f"\\n=== STAGE_W{{wi}} PARALLEL({{len(wave)}}) ===", flush=True)
+        for name, cmd in wave:
+            log_p = pathlib.Path(f"/kaggle/working/{{name}}.log")
+            print(f">>> [PARALLEL {{name}}] {{cmd}}", flush=True)
+            fh = open(log_p, "w", encoding="utf-8")
+            p = subprocess.Popen(cmd, shell=True, cwd=str(repo_dir), env=env, stdout=fh, stderr=subprocess.STDOUT)
+            procs.append((name, p, fh, log_p))
+        rc_fail = 0
+        for name, p, fh, log_p in procs:
+            rc = p.wait()
+            fh.close()
+            print(f"\\n=== ARM {{name}} EXIT={{rc}} ===", flush=True)
+            txt = log_p.read_text(encoding="utf-8", errors="replace")
+            print(txt[-1500:], flush=True)
+            arm_logs.append((name, log_p))
+            if rc != 0:
+                rc_fail = rc
+        if rc_fail != 0:
+            sys.exit(rc_fail)
 
 train_s = time.perf_counter() - t_train
 print(f"M4_KAGGLE_TRAIN_WALL_S={{train_s:.2f}} TOTAL_WALL_S={{time.perf_counter() - t0:.2f}}", flush=True)
@@ -287,6 +334,9 @@ for reg_dir in sorted(pathlib.Path("/kaggle/working").glob("m4_*")):
         "fire": ba.get("fire_utilization_rate"),
         "stuck": ba.get("stuck_step_rate"),
         "ammo0": ba.get("disabled_by_ammo_count"),
+        "eval_det": gm.get("eval_deterministic"),
+        "eval_ph": gm.get("eval_phase_id"),
+        "eval_ff": gm.get("eval_ff_weight"),
         "per_p": per_p,
     }}
     print(json.dumps(compact, sort_keys=True), flush=True)
@@ -339,8 +389,8 @@ def extract_live_telemetry_lines(log_text: str) -> List[str]:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Push & live-poll TankVex M4 Kaggle GPU T4 x2 job from Termux (v3.1)")
-    p.add_argument("--mode", choices=["smoke", "dual-slot1", "dual-slot2", "train"], default="smoke")
+    p = argparse.ArgumentParser(description="Push & live-poll TankVex M4 Kaggle GPU T4 x2 job from Termux (v3.2)")
+    p.add_argument("--mode", choices=["smoke", "bc-ablation", "dual-slot1", "dual-slot2", "train"], default="smoke")
     p.add_argument("--num-envs", type=int, default=32)
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--gamma", type=float, default=0.997)
@@ -361,6 +411,7 @@ def main() -> None:
 
     title_map = {
         "smoke": "TankVex M4 Smoke GPU",
+        "bc-ablation": "TankVex M4 BC Ablation GPU",
         "dual-slot1": "TankVex M4 Dual Slot1 GPU",
         "dual-slot2": "TankVex M4 Dual Slot2 GPU",
         "train": "TankVex M4 Train GPU",

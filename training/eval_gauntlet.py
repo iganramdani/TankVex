@@ -120,15 +120,18 @@ def run_mirrored_match(
     actor_team: int,
     opponent_actor: Optional[TankActorNet] = None,
     max_decision_steps: int = 2400,
+    deterministic: bool = True,
+    phase_id: float = 2.0,
+    ff_weight: float = 1.0,
 ) -> Dict[str, Any]:
-    """Runs one deterministic match with `actor` on `actor_team` (0 or 1)."""
+    """Runs one match with `actor` on `actor_team` (0 or 1); official default is deterministic/phase2."""
     obs, info = env.reset(
         seed=seed,
         map_id=map_id,
         comp_mode=comp_mode,
         n_per_team=n_per_team,
-        phase_id=2.0,
-        ff_weight=1.0,
+        phase_id=phase_id,
+        ff_weight=ff_weight,
         opponent="champion" if opponent_actor is not None else f"rule_bot_{opponent_personality}",
     )
     my_idx = _team_tank_indices(n_per_team, actor_team)
@@ -161,7 +164,7 @@ def run_mirrored_match(
             actions[opp_idx] = opp_act.cpu().numpy().astype(np.uint8)
 
         my_t = _obs_slice_to_torch(obs, my_idx, device)
-        my_act, _, _, h_my = sample_masked_actions(actor, my_t, h_my, deterministic=True)
+        my_act, _, _, h_my = sample_masked_actions(actor, my_t, h_my, deterministic=deterministic)
         my_act_np = my_act.cpu().numpy().astype(np.uint8)
         actions[my_idx] = my_act_np
 
@@ -226,6 +229,9 @@ def _run_batched_matches(
     n_per_team: int,
     opponent_actor: Optional[TankActorNet] = None,
     max_decision_steps: int = 2400,
+    deterministic: bool = True,
+    phase_id: float = 2.0,
+    ff_weight: float = 1.0,
 ) -> List[Dict[str, Any]]:
     """Runs a chunk of <= vec.num_envs deterministic matches in lockstep batched GPU passes."""
     m = len(match_specs)
@@ -245,8 +251,8 @@ def _run_batched_matches(
             map_id=int(spec["map_id"]),
             comp_mode=int(spec["comp_mode"]),
             n_per_team=n_per_team,
-            phase_id=2.0,
-            ff_weight=1.0,
+            phase_id=phase_id,
+            ff_weight=ff_weight,
             opponent=(
                 "champion"
                 if opponent_actor is not None
@@ -283,7 +289,7 @@ def _run_batched_matches(
 
         my_batch = _stack_active_obs_to_torch(obs_list, my_idx_list, active_slots, device)
         h_my_in = h_my.index_select(0, slot_tensor).reshape(k_act * n_per_team, actor.hidden_dim)
-        my_act, _, _, h_my_next = sample_masked_actions(actor, my_batch, h_my_in, deterministic=True)
+        my_act, _, _, h_my_next = sample_masked_actions(actor, my_batch, h_my_in, deterministic=deterministic)
         my_act_np = my_act.cpu().numpy().astype(np.uint8).reshape(k_act, n_per_team, 4)
         h_my.index_copy_(0, slot_tensor, h_my_next.reshape(k_act, n_per_team, actor.hidden_dim))
 
@@ -391,6 +397,9 @@ def evaluate_gauntlet(
     comps: Sequence[Tuple[int, str]] = HET_2V2_COMPS,
     opponent_actor: Optional[TankActorNet] = None,
     batch_size: int = 16,
+    deterministic: bool = True,
+    phase_id: float = 2.0,
+    ff_weight: float = 1.0,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
     """Runs full mirrored 4-personality mini-gauntlet + returns (metrics, behavior_audit, replays)."""
     actor.eval()
@@ -462,6 +471,9 @@ def evaluate_gauntlet(
                 match_specs=chunk,
                 n_per_team=n_per_team,
                 opponent_actor=None,
+                deterministic=deterministic,
+                phase_id=phase_id,
+                ff_weight=ff_weight,
             )
             for res in chunk_res:
                 p_name = str(res["opponent"])
@@ -512,6 +524,9 @@ def evaluate_gauntlet(
                     match_specs=chunk,
                     n_per_team=n_per_team,
                     opponent_actor=opponent_actor,
+                    deterministic=deterministic,
+                    phase_id=phase_id,
+                    ff_weight=ff_weight,
                 )
                 for res in chunk_res:
                     cw += res["score"]
@@ -543,6 +558,9 @@ def evaluate_gauntlet(
         "timeout_rate": tot_timeouts / max(1, tot_games),
         "avg_duration_s": tot_dur / max(1, tot_games),
         "vs_prev_champion_win_rate": prev_champ_wr,
+        "eval_deterministic": bool(deterministic),
+        "eval_phase_id": float(phase_id),
+        "eval_ff_weight": float(ff_weight),
         "per_personality": per_personality,
     }
     behavior_audit = {

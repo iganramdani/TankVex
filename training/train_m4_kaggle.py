@@ -197,12 +197,31 @@ def slice_team_obs(
     )
 
 
+def parse_bc_personalities(raw: str) -> Tuple[int, ...]:
+    """Parses comma-separated RuleBot personality IDs in {1,2,3,4} (deduped, order-preserving)."""
+    parts = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not parts:
+        raise ValueError("bc_personalities must be a non-empty comma-separated list of IDs in {1,2,3,4}")
+    out: List[int] = []
+    for tok in parts:
+        try:
+            pid = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"Invalid personality ID '{tok}' in bc_personalities='{raw}'") from exc
+        if pid not in (1, 2, 3, 4):
+            raise ValueError(f"Personality ID {pid} out of range {{1,2,3,4}}")
+        if pid not in out:
+            out.append(pid)
+    return tuple(out)
+
+
 def collect_bc_demos(
     vec: TankVexVecEnv,
     cfg: MAPPOConfig,
     my_slots: np.ndarray,
+    bc_personalities: Tuple[int, ...] = (1, 2, 3, 4),
 ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
-    """Collects mirrored Team 0/1 fog-safe 4-personality RuleBot demos for BC initialization."""
+    """Collects mirrored Team 0/1 fog-safe RuleBot demos from `bc_personalities` vs 4-personality opps."""
     steps = cfg.bc_steps
     e_n = cfg.num_envs
     n_a = cfg.n_per_team
@@ -223,7 +242,7 @@ def collect_bc_demos(
     dones_buf = np.zeros((steps, e_n), dtype=np.float32)
 
     rng = np.random.default_rng(cfg.bc_seed)
-    demo_p = [1 + (i % 4) for i in range(e_n)]
+    demo_p = [int(bc_personalities[i % len(bc_personalities)]) for i in range(e_n)]
     opp_p = [1 + ((i + 1) % 4) for i in range(e_n)]
     seeds = [int(cfg.bc_seed * 1000 + i) for i in range(e_n)]
     obs, _ = vec.reset(
@@ -259,7 +278,7 @@ def collect_bc_demos(
 
         for ei in range(e_n):
             if dones[ei]:
-                demo_p[ei] = int(rng.integers(1, 5))
+                demo_p[ei] = int(bc_personalities[int(rng.integers(0, len(bc_personalities)))])
                 opp_p[ei] = int(rng.integers(1, 5))
                 comp_mode = HET_2V2_COMPS[int(rng.integers(0, len(HET_2V2_COMPS)))][0]
                 new_seed = int(rng.integers(1, 2**31 - 1))
@@ -309,6 +328,10 @@ def write_run_manifest(
         "bc_seed": int(cfg.bc_seed),
         "fail_fast_gates": bool(getattr(args, "fail_fast_gates", False)),
         "bc_only": bool(getattr(args, "bc_only", False)),
+        "bc_personalities": getattr(args, "bc_personalities", "1,2,3,4"),
+        "eval_stochastic": bool(getattr(args, "eval_stochastic", False)),
+        "eval_phase_id": float(getattr(args, "eval_phase_id", 2.0)),
+        "eval_ff_weight": float(getattr(args, "eval_ff_weight", 1.0)),
         "save_bc_ckpt": getattr(args, "save_bc_ckpt", None),
         "load_bc_ckpt": getattr(args, "load_bc_ckpt", None),
         "code_sha256": code_sha256,
@@ -394,6 +417,9 @@ def run_and_register_gauntlet(
         c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
         prev_champ.load_state_dict(c_state["actor"])
 
+    eval_det = not bool(getattr(args, "eval_stochastic", False))
+    eval_ph = float(getattr(args, "eval_phase_id", 2.0))
+    eval_ff = float(getattr(args, "eval_ff_weight", 1.0))
     t_g = time.perf_counter()
     metrics, audit, replays = evaluate_gauntlet(
         actor=trainer.actor,
@@ -402,6 +428,9 @@ def run_and_register_gauntlet(
         n_per_team=cfg.n_per_team,
         opponent_actor=prev_champ,
         batch_size=args.eval_batch_size,
+        deterministic=eval_det,
+        phase_id=eval_ph,
+        ff_weight=eval_ff,
     )
     gauntlet_s = time.perf_counter() - t_g
     gate = evaluate_promotion_gate(
@@ -439,7 +468,8 @@ def run_and_register_gauntlet(
         f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
         f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
         f"fire={audit['fire_utilization_rate']:.4f} draw={metrics['draw_rate']:.3f} "
-        f"stk={stuck_rate:.4f} promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
+        f"stk={stuck_rate:.4f} eval_det={int(eval_det)} eval_ph={eval_ph:.1f} eval_ff={eval_ff:.1f} "
+        f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
         f"manifest={manifest_path}",
         flush=True,
     )
@@ -539,8 +569,12 @@ def train_m4(args: argparse.Namespace) -> None:
                 _print_trajectory_summary(trajectory_rows)
                 return
         elif cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None:
+            bc_personalities = parse_bc_personalities(args.bc_personalities)
+            bc_p_str = ",".join(str(x) for x in bc_personalities)
             t_bc = time.perf_counter()
-            bc_obs, bc_acts, bc_dones = collect_bc_demos(vec, cfg, my_slots)
+            bc_obs, bc_acts, bc_dones = collect_bc_demos(
+                vec, cfg, my_slots, bc_personalities=bc_personalities
+            )
             bc_stats = bc_train_on_buffer(
                 actor=trainer.actor,
                 obs_buf=bc_obs,
@@ -558,7 +592,7 @@ def train_m4(args: argparse.Namespace) -> None:
             bc_wall_s = time.perf_counter() - t_bc
             print(
                 f"M4_BC_WARMSTART steps={cfg.bc_steps} epochs={cfg.bc_epochs} seed={cfg.bc_seed} "
-                f"mirror=1 kl_bc_anchor={int(trainer.bc_actor is not None)} "
+                f"bc_p={bc_p_str} mirror=1 kl_bc_anchor={int(trainer.bc_actor is not None)} "
                 f"loss_init={bc_stats['bc_loss_init']:.4f} "
                 f"loss_final={bc_stats['bc_loss_final']:.4f} "
                 f"acc_move={bc_stats['bc_acc_move']:.3f} "
@@ -583,6 +617,7 @@ def train_m4(args: argparse.Namespace) -> None:
                         "actor": trainer.actor.state_dict(),
                         "bc_stats": bc_stats,
                         "bc_seed": cfg.bc_seed,
+                        "bc_personalities": bc_personalities,
                         "sim_commit": sim_commit,
                     },
                     str(bc_out),
@@ -835,6 +870,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--load-bc-ckpt", type=str, default=None)
     p.add_argument("--skip-u00000-eval", action="store_true")
     p.add_argument("--fail-fast-gates", action="store_true")
+    # v3.2 BC personality ablation + isolated eval diagnostic controls
+    p.add_argument("--bc-personalities", type=str, default="1,2,3,4")
+    p.add_argument("--eval-stochastic", action="store_true")
+    p.add_argument("--eval-phase-id", type=float, default=2.0)
+    p.add_argument("--eval-ff-weight", type=float, default=1.0)
     return p.parse_args()
 
 

@@ -51,6 +51,7 @@ from training.train_m4_kaggle import (  # noqa: E402
     evaluate_full_burn_scorecard,
     format_trajectory_row,
     slice_team_obs,
+    parse_bc_personalities,
     write_run_manifest,
 )
 
@@ -711,6 +712,74 @@ def test_v3_1_live_ffi_bc_and_mappo() -> None:
         vec.close()
 
 
+def test_v3_2_bc_personalities_and_eval_controls() -> None:
+    """Catching test: v3.2 BC personality parser, locked eval defaults, and bc-ablation launcher."""
+    import ast
+    import inspect
+    from training.eval_gauntlet import evaluate_gauntlet
+    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
+
+    assert parse_bc_personalities("1,2,3,4") == (1, 2, 3, 4)
+    assert parse_bc_personalities("1") == (1,)
+    assert parse_bc_personalities("1,2") == (1, 2)
+    assert parse_bc_personalities(" 2 , 1 , 2 ") == (2, 1)
+    for bad in ("", "0", "5", "1,5", "abc"):
+        failed = False
+        try:
+            parse_bc_personalities(bad)
+        except ValueError:
+            failed = True
+        assert failed, f"Expected ValueError for invalid bc_personalities={bad!r}"
+
+    sig = inspect.signature(evaluate_gauntlet)
+    assert sig.parameters["deterministic"].default is True
+    assert sig.parameters["phase_id"].default == 2.0
+    assert sig.parameters["ff_weight"].default == 1.0
+
+    ns = argparse.Namespace(
+        mode="bc-ablation",
+        num_envs=32,
+        rollout_steps=256,
+        gamma=0.997,
+        bc_steps=1536,
+        bc_epochs=15,
+        draw_penalty=0.30,
+        actor_lr=1e-4,
+        critic_lr=5e-4,
+        entropy_start=0.01,
+        entropy_end=0.003,
+        warmup_updates=15,
+        total_updates=150,
+        eval_every=50,
+        eval_seeds=8,
+        no_fail_fast_gates=False,
+        dry_run=True,
+    )
+    waves = _execution_waves(ns)
+    flat_arms = [arm for w in waves for arm in w]
+    names = [n for n, _ in flat_arms]
+    assert names == [
+        "bc_arm_4p",
+        "bc_arm_brawler",
+        "bc_arm_brawler_flanker",
+        "diag_ctrl_stochastic",
+        "diag_ctrl_phase1_ff05",
+    ], names
+    cmd_map = dict(flat_arms)
+    assert "--bc-personalities 1,2,3,4" in cmd_map["bc_arm_4p"]
+    assert "--bc-personalities 1 " in cmd_map["bc_arm_brawler"]
+    assert "--bc-personalities 1,2 " in cmd_map["bc_arm_brawler_flanker"]
+    assert "--eval-stochastic" not in cmd_map["bc_arm_4p"]
+    assert "--eval-stochastic" in cmd_map["diag_ctrl_stochastic"]
+    assert "--load-bc-ckpt" in cmd_map["diag_ctrl_stochastic"]
+    assert "--eval-phase-id 1.0 --eval-ff-weight 0.5" in cmd_map["diag_ctrl_phase1_ff05"]
+    assert "--load-bc-ckpt" in cmd_map["diag_ctrl_phase1_ff05"]
+
+    remote_code = build_remote_script(ns)
+    ast.parse(remote_code)
+    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -727,6 +796,7 @@ def main() -> None:
     test_registry_and_promotion_gate()
     test_v3_1_bc_illegal_target_masking()
     test_v3_1_fail_fast_gates_and_manifest()
+    test_v3_2_bc_personalities_and_eval_controls()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -742,7 +812,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 
