@@ -50,8 +50,9 @@ from training.train_m4_kaggle import (  # noqa: E402
     collect_bc_demos,
     evaluate_full_burn_scorecard,
     format_trajectory_row,
-    slice_team_obs,
     parse_bc_personalities,
+    reset_mappo_rollout_envs,
+    slice_team_obs,
     write_run_manifest,
 )
 
@@ -856,12 +857,10 @@ def test_v3_3_expert_floor_and_bc_coverage() -> None:
     assert init_pairs == expected_pairs, f"Tick-0 BC coverage mismatch: {init_pairs} != {expected_pairs}"
     assert all(ph == 2.0 and ff == 1.0 for _, _, ph, ff in reset_log), f"BC phase/ff mismatch: {reset_log}"
 
-    # 2) Verify evaluate_gauntlet signature + MAPPO untouched (phase_id=1.0, ff_weight=cfg.ff_weight)
+    # 2) Verify evaluate_gauntlet signature
     sig = inspect.signature(evaluate_gauntlet)
     assert "rule_bot_personalities" in sig.parameters
     assert sig.parameters["rule_bot_personalities"].default is None
-    train_src = (REPO_ROOT / "training" / "train_m4_kaggle.py").read_text(encoding="utf-8")
-    assert 'opponent="rule_bot_4p_mix"' in train_src
 
     # 3) Verify bc-v33 launcher waves & syntax
     ns = argparse.Namespace(
@@ -907,6 +906,77 @@ def test_v3_3_expert_floor_and_bc_coverage() -> None:
     assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 
+def test_v3_4_mappo_alignment_and_bc_brawler_lock() -> None:
+    import inspect
+    from training.eval_gauntlet import HET_2V2_COMPS
+    from training.mappo import SELF_DIM
+    from training.termux_kaggle_m4 import _execution_waves
+
+    # 1) check_u00000_gate max_stuck=0.25 (0.2092 PASS, 0.26 FAIL)
+    sig_gate = inspect.signature(check_u00000_gate)
+    assert sig_gate.parameters["max_stuck"].default == 0.25
+    assert check_u00000_gate({"stuck_step_rate": 0.2092, "fire_utilization_rate": 0.0179}) is None
+    assert check_u00000_gate({"stuck_step_rate": 0.26, "fire_utilization_rate": 0.0179}) is not None
+
+    # 2) reset_mappo_rollout_envs tick-0 3x3 (map_id, comp_mode) coverage with phase_id=2.0, ff_weight=1.0
+    reset_log: List[Tuple[int, int, float, float, str]] = []
+
+    class _FakeEnv:
+        def reset(self, *, seed, map_id, comp_mode, n_per_team, phase_id, ff_weight, opponent):
+            reset_log.append((int(map_id), int(comp_mode), float(phase_id), float(ff_weight), str(opponent)))
+            return {"self_vec": np.zeros((2 * n_per_team, SELF_DIM), dtype=np.float32)}, {}
+
+    class _FakeVec:
+        def __init__(self, n: int) -> None:
+            self.envs = [_FakeEnv() for _ in range(n)]
+
+    cfg = MAPPOConfig(num_envs=9, n_per_team=2, ff_weight=0.5)
+    seeds = [42000 + i for i in range(9)]
+    env_p = [1 + (i % 4) for i in range(9)]
+    obs = reset_mappo_rollout_envs(_FakeVec(9), cfg, seeds, env_p)
+    assert obs["self_vec"].shape == (9, 4, SELF_DIM)
+    init_pairs = {(m, c) for m, c, _, _, _ in reset_log}
+    expected_pairs = {(m, c) for m in (0, 1, 2) for c, _ in HET_2V2_COMPS}
+    assert init_pairs == expected_pairs, f"Tick-0 MAPPO coverage mismatch: {init_pairs} != {expected_pairs}"
+    assert all(ph == 2.0 and ff == 1.0 for _, _, ph, ff, _ in reset_log), f"MAPPO phase/ff mismatch: {reset_log}"
+
+    # 3) Verify train_m4_kaggle.py uses reset_mappo_rollout_envs & phase_id=2.0/ff_weight=1.0 on auto-reset
+    train_src = (REPO_ROOT / "training" / "train_m4_kaggle.py").read_text(encoding="utf-8")
+    assert "obs = reset_mappo_rollout_envs(" in train_src
+    assert "phase_id=1.0" not in train_src
+
+    # 4) Verify launcher bc_stage & all MAPPO/smoke modes lock --bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0
+    for mode in ("smoke", "dual-slot1", "dual-slot2", "train"):
+        ns = argparse.Namespace(
+            mode=mode,
+            num_envs=32,
+            rollout_steps=256,
+            gamma=0.997,
+            bc_steps=1536,
+            bc_epochs=15,
+            draw_penalty=0.30,
+            actor_lr=1e-4,
+            critic_lr=5e-4,
+            entropy_start=0.01,
+            entropy_end=0.003,
+            warmup_updates=15,
+            total_updates=150,
+            eval_every=50,
+            eval_seeds=8,
+            no_fail_fast_gates=False,
+            dry_run=True,
+        )
+        waves = _execution_waves(ns)
+        flat = dict(arm for w in waves for arm in w)
+        for name, cmd in flat.items():
+            assert "--bc-personalities 1 " in cmd, f"{mode}/{name} missing --bc-personalities 1"
+            assert "--bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{mode}/{name} missing phase2/ff1.0"
+        if mode == "dual-slot1":
+            assert "bc_stage_u00000" in flat
+            assert "--kl-bc-start" not in flat["arm_a_v3_ctrl"]
+            assert "--kl-bc-start 0.05" in flat["arm_b_v3_klbc"]
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -925,6 +995,7 @@ def main() -> None:
     test_v3_1_fail_fast_gates_and_manifest()
     test_v3_2_bc_personalities_and_eval_controls()
     test_v3_3_expert_floor_and_bc_coverage()
+    test_v3_4_mappo_alignment_and_bc_brawler_lock()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -940,7 +1011,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

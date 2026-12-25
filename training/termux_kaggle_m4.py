@@ -186,7 +186,8 @@ def _stage_and_arm_commands(args: argparse.Namespace) -> Tuple[Optional[Tuple[st
                         "python3 training/train_m4_kaggle.py --device cuda:0 "
                         "--seed 42 --bc-seed 7001 "
                         "--num-envs 32 --rollout-steps 64 --gamma 0.997 "
-                        "--bc-steps 512 --bc-epochs 10 --draw-penalty 0.30 "
+                        "--bc-steps 512 --bc-epochs 10 --bc-personalities 1 "
+                        "--bc-phase-id 2.0 --bc-ff-weight 1.0 --draw-penalty 0.30 "
                         "--actor-lr 0.0001 --critic-lr 0.0005 "
                         "--entropy-start 0.01 --entropy-end 0.003 "
                         "--warmup-updates 2 --total-updates 4 "
@@ -200,6 +201,7 @@ def _stage_and_arm_commands(args: argparse.Namespace) -> Tuple[Optional[Tuple[st
     base_v3 = (
         f"--num-envs {args.num_envs} --rollout-steps {args.rollout_steps} "
         f"--gamma {args.gamma} --bc-steps {args.bc_steps} --bc-epochs {args.bc_epochs} "
+        "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0 "
         f"--draw-penalty {args.draw_penalty} "
         f"--actor-lr {args.actor_lr} --critic-lr {args.critic_lr} "
         f"--entropy-start {args.entropy_start} --entropy-end {args.entropy_end} "

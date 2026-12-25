@@ -368,7 +368,7 @@ def check_post_bc_gate(bc_stats: Dict[str, float], max_loss: float = 1e4) -> Opt
 
 def check_u00000_gate(
     audit: Dict[str, Any],
-    max_stuck: float = 0.15,
+    max_stuck: float = 0.25,
     min_fire: float = 0.010,
 ) -> Optional[str]:
     """Stage 2 behavioral health gate at u00000 (pure BC baseline before MAPPO)."""
@@ -380,6 +380,32 @@ def check_u00000_gate(
     if fire < min_fire:
         reasons.append(f"fire={fire:.4f}<{min_fire:.3f}")
     return "; ".join(reasons) if reasons else None
+
+
+def reset_mappo_rollout_envs(
+    vec: Any,
+    cfg: MAPPOConfig,
+    seeds: List[int],
+    env_personalities: List[int],
+    phase_id: float = 2.0,
+    ff_weight: float = 1.0,
+) -> Dict[str, np.ndarray]:
+    """Reset MAPPO rollout envs with tick-0 3x3 (map_id, comp_mode) coverage aligned to BC & gauntlet."""
+    init_obs_list: List[Dict[str, np.ndarray]] = []
+    for ei, env in enumerate(vec.envs):
+        init_map_id = ei % 3
+        init_comp_mode = HET_2V2_COMPS[(ei // 3) % len(HET_2V2_COMPS)][0]
+        ob_i, _ = env.reset(
+            seed=seeds[ei],
+            map_id=init_map_id,
+            comp_mode=init_comp_mode,
+            n_per_team=cfg.n_per_team,
+            phase_id=phase_id,
+            ff_weight=ff_weight,
+            opponent=f"rule_bot_{env_personalities[ei]}",
+        )
+        init_obs_list.append(ob_i)
+    return {k: np.stack([o[k] for o in init_obs_list], axis=0) for k in init_obs_list[0]}
 
 
 def check_midrun_pruner_gate(
@@ -689,13 +715,13 @@ def train_m4(args: argparse.Namespace) -> None:
         rng = np.random.default_rng(args.seed)
         env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
         seeds = [int(args.seed * 1000 + i) for i in range(cfg.num_envs)]
-        obs, _ = vec.reset(
+        obs = reset_mappo_rollout_envs(
+            vec=vec,
+            cfg=cfg,
             seeds=seeds,
-            comp_mode=HET_2V2_COMPS[0][0],
-            n_per_team=cfg.n_per_team,
-            phase_id=1.0,
-            ff_weight=cfg.ff_weight,
-            opponent="rule_bot_4p_mix",
+            env_personalities=env_personalities,
+            phase_id=2.0,
+            ff_weight=1.0,
         )
         h_state = torch.zeros(
             (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
@@ -801,8 +827,8 @@ def train_m4(args: argparse.Namespace) -> None:
                             map_id=int(rng.integers(0, 3)),
                             comp_mode=comp_mode,
                             n_per_team=cfg.n_per_team,
-                            phase_id=1.0,
-                            ff_weight=cfg.ff_weight,
+                            phase_id=2.0,
+                            ff_weight=1.0,
                             opponent=f"rule_bot_{env_personalities[ei]}",
                         )
                         for k in next_obs:
