@@ -1456,6 +1456,38 @@ def test_pfsp_stratified_and_resume_lr() -> None:
     assert abs(t2.actor_opt.param_groups[0]["lr"] - 5e-5) < 1e-12
 
 
+def test_league_lite_pool_and_dual_team_slots() -> None:
+    """Catching tests for LeagueLitePool (4 frozen + 2 self + 2 RuleBot, snapshot WR gate >= 0.60)."""
+    from training.train_m4_kaggle import LeagueLitePool
+
+    actor = TankActorNet(hidden_dim=128)
+    pool = LeagueLitePool(
+        num_envs=8,
+        initial_actor=actor,
+        device=torch.device("cpu"),
+        frozen_envs=4,
+        self_envs=2,
+        rulebot_envs=2,
+        snapshot_wr_gate=0.60,
+    )
+    assert pool.roles.count("frozen") == 4
+    assert pool.roles.count("self") == 2
+    assert pool.roles.count("rulebot") == 2
+    assert len(pool.snapshots) == 1
+
+    # Below gate (5/10 = 0.50 < 0.60) -> do NOT add snapshot
+    for i in range(10):
+        pool.record_pool_episode(won=(i < 5))
+    added, wr = pool.maybe_add_snapshot(actor)
+    assert not added and abs(wr - 0.50) < 1e-6 and len(pool.snapshots) == 1
+
+    # At/above gate (7/10 = 0.70 >= 0.60) -> add frozen snapshot
+    for i in range(10):
+        pool.record_pool_episode(won=(i < 7))
+    added2, wr2 = pool.maybe_add_snapshot(actor)
+    assert added2 and abs(wr2 - 0.70) < 1e-6 and len(pool.snapshots) == 2
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1483,6 +1515,7 @@ def main() -> None:
     test_batch_a_python_rl_and_eval_fixes()
     test_patch_minimal_1_pointer_counts_and_strict_kl()
     test_pfsp_stratified_and_resume_lr()
+    test_league_lite_pool_and_dual_team_slots()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1498,7 +1531,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok patch_m1=ok pfsp=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

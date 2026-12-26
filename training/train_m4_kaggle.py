@@ -508,6 +508,66 @@ class PFSPTracker:
         )
 
 
+class LeagueLitePool:
+    """Stratified League-Lite opponent pool: frozen snapshots + current self-play + RuleBot anchors."""
+
+    def __init__(
+        self,
+        num_envs: int,
+        initial_actor: TankActorNet,
+        device: torch.device,
+        frozen_envs: int = 4,
+        self_envs: int = 2,
+        rulebot_envs: int = 2,
+        snapshot_wr_gate: float = 0.60,
+        max_snapshots: int = 8,
+    ) -> None:
+        if frozen_envs + self_envs + rulebot_envs != num_envs:
+            raise ValueError(
+                f"LeagueLitePool env split ({frozen_envs}+{self_envs}+{rulebot_envs}) != num_envs ({num_envs})"
+            )
+        self.roles: List[str] = (
+            ["frozen"] * frozen_envs + ["self"] * self_envs + ["rulebot"] * rulebot_envs
+        )
+        self.snapshot_wr_gate = float(snapshot_wr_gate)
+        self.max_snapshots = int(max_snapshots)
+        self.device = device
+        self.snapshots: List[TankActorNet] = []
+        self.add_snapshot(initial_actor)
+        self.env_snap_idx: List[int] = [0] * num_envs
+        self.pool_wins = 0
+        self.pool_games = 0
+
+    def add_snapshot(self, actor: TankActorNet) -> None:
+        snap = TankActorNet(hidden_dim=actor.hidden_dim).to(self.device)
+        snap.load_state_dict({k: v.detach().clone() for k, v in actor.state_dict().items()})
+        snap.eval()
+        for p in snap.parameters():
+            p.requires_grad_(False)
+        self.snapshots.append(snap)
+        if len(self.snapshots) > self.max_snapshots:
+            # Always keep snapshot[0] (initial u00200 anchor), evict oldest intermediate
+            self.snapshots.pop(1)
+
+    def record_pool_episode(self, won: bool) -> None:
+        self.pool_games += 1
+        if won:
+            self.pool_wins += 1
+
+    def maybe_add_snapshot(self, actor: TankActorNet) -> Tuple[bool, float]:
+        wr = self.pool_wins / max(1, self.pool_games)
+        added = False
+        if self.pool_games > 0 and wr >= self.snapshot_wr_gate:
+            self.add_snapshot(actor)
+            added = True
+        self.pool_wins = 0
+        self.pool_games = 0
+        return added, wr
+
+    def sample_snapshot_idx(self, rng: np.random.Generator) -> int:
+        return int(rng.integers(0, len(self.snapshots)))
+
+
 def check_midrun_pruner_gate(
     audit: Dict[str, Any],
     last_stats: Optional[Dict[str, float]],
@@ -849,6 +909,26 @@ def train_m4(args: argparse.Namespace) -> None:
         h_state = torch.zeros(
             (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
         )
+        opp_slots = np.stack(
+            [np.arange(1 - int(t), 2 * cfg.n_per_team, 2, dtype=np.int64) for t in env_teams],
+            axis=0,
+        )
+        opp_h_state = torch.zeros(
+            (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
+        )
+        league = (
+            LeagueLitePool(
+                num_envs=cfg.num_envs,
+                initial_actor=trainer.actor,
+                device=device,
+                frozen_envs=args.league_frozen_envs,
+                self_envs=args.league_self_envs,
+                rulebot_envs=args.league_rulebot_envs,
+                snapshot_wr_gate=args.league_snapshot_wr_gate,
+            )
+            if args.league_lite
+            else None
+        )
 
         t_start = time.perf_counter()
         ep_stuck_pen_acc = np.zeros(cfg.num_envs, dtype=np.float32)
@@ -906,12 +986,46 @@ def train_m4(args: argparse.Namespace) -> None:
                 val_np = val_t.cpu().numpy()
                 h_state = h_next.reshape(cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
 
-                # Fill opponent slots via rotating 4 RuleBot personalities; overwrite our mirrored team
+                # Fill opponent slots via League-Lite (frozen/self neural + RuleBot anchor) or rotating RuleBot
                 full_actions = np.zeros((cfg.num_envs, 20, 4), dtype=np.uint8)
-                for ei, env in enumerate(vec.envs):
-                    rb = env.rule_bot_actions(personality_mode=env_personalities[ei])
-                    full_actions[ei] = rb
-                    full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
+                if league is not None:
+                    os_v, oter, oa_t, oa_m, oe_t, oe_m, og_v, oact_m = slice_team_obs(obs, opp_slots)
+                    with torch.no_grad():
+                        for ei, env in enumerate(vec.envs):
+                            role = league.roles[ei]
+                            if role == "rulebot":
+                                full_actions[ei] = env.rule_bot_actions(
+                                    personality_mode=env_personalities[ei]
+                                )
+                            else:
+                                opp_actor = (
+                                    trainer.actor
+                                    if role == "self"
+                                    else league.snapshots[league.env_snap_idx[ei]]
+                                )
+                                opp_obs_ei = {
+                                    "self_vec": torch.as_tensor(os_v[ei], device=device),
+                                    "terrain": torch.as_tensor(oter[ei], device=device),
+                                    "ally_tokens": torch.as_tensor(oa_t[ei], device=device),
+                                    "ally_mask": torch.as_tensor(oa_m[ei], device=device),
+                                    "enemy_tokens": torch.as_tensor(oe_t[ei], device=device),
+                                    "enemy_mask": torch.as_tensor(oe_m[ei], device=device),
+                                    "global_vec": torch.as_tensor(og_v[ei], device=device),
+                                    "action_masks": torch.as_tensor(oact_m[ei], device=device),
+                                }
+                                opp_act_t, _, _, opp_h_next = sample_masked_actions(
+                                    opp_actor, opp_obs_ei, opp_h_state[ei], deterministic=False
+                                )
+                                opp_h_state[ei] = opp_h_next
+                                full_actions[ei, opp_slots[ei]] = (
+                                    opp_act_t.cpu().numpy().astype(np.uint8)
+                                )
+                            full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
+                else:
+                    for ei, env in enumerate(vec.envs):
+                        rb = env.rule_bot_actions(personality_mode=env_personalities[ei])
+                        full_actions[ei] = rb
+                        full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
 
                 next_obs, rew, dones, infos = vec.step(full_actions, ticks_per_step=6)
 
@@ -967,6 +1081,11 @@ def train_m4(args: argparse.Namespace) -> None:
                             ep_cap_hit_count += 1
                         ep_stuck_pen_acc[ei] = 0.0
                         h_state[ei].zero_()
+                        opp_h_state[ei].zero_()
+                        if league is not None and league.roles[ei] == "frozen":
+                            won_pool = int(infos[ei].get("winner", -1)) == int(env_teams[ei])
+                            league.record_pool_episode(won=won_pool)
+                            league.env_snap_idx[ei] = league.sample_snapshot_idx(rng)
                         if pfsp is not None:
                             won = int(infos[ei].get("winner", -1)) == int(env_teams[ei])
                             pfsp.record_episode(env_personalities[ei], won=won)
@@ -1049,6 +1168,44 @@ def train_m4(args: argparse.Namespace) -> None:
                     trajectory_rows,
                     last_stats,
                 )
+                if league is not None:
+                    added_snap, pool_wr = league.maybe_add_snapshot(trainer.actor)
+                    from training.eval_gauntlet import run_mirrored_match
+                    l_env = TankVexEnv()
+                    m_res, v_res = [], []
+                    for si, lseed in enumerate((9101, 9102, 9103, 9104)):
+                        for side in (0, 1):
+                            m_res.append(
+                                run_mirrored_match(
+                                    env=l_env, actor=trainer.actor, device=device,
+                                    seed=lseed, map_id=si % 3, comp_mode=si % 3,
+                                    n_per_team=cfg.n_per_team, opponent_personality=1,
+                                    actor_team=side, opponent_actor=trainer.actor,
+                                    deterministic=True, phase_id=2.0, ff_weight=1.0,
+                                )
+                            )
+                            v_res.append(
+                                run_mirrored_match(
+                                    env=l_env, actor=trainer.actor, device=device,
+                                    seed=lseed, map_id=si % 3, comp_mode=si % 3,
+                                    n_per_team=cfg.n_per_team, opponent_personality=1,
+                                    actor_team=side, opponent_actor=league.snapshots[0],
+                                    deterministic=True, phase_id=2.0, ff_weight=1.0,
+                                )
+                            )
+                    l_env.close()
+                    m_draw = sum(1 for r in m_res if r.get("winner") == 2) / len(m_res)
+                    m_shots = sum(r.get("actual_shots_fired", 0) for r in m_res)
+                    v_wr = sum(1 for r in v_res if r.get("winner") == r.get("actor_team")) / len(v_res)
+                    v_draw = sum(1 for r in v_res if r.get("winner") == 2) / len(v_res)
+                    v_shots = sum(r.get("actual_shots_fired", 0) for r in v_res)
+                    print(
+                        f"M4_LEAGUE_EVAL step={int(stats['update_step'])} pool_size={len(league.snapshots)} "
+                        f"pool_wr={pool_wr:.3f} added_snap={int(added_snap)} "
+                        f"mirror_draw={m_draw:.3f} mirror_shots={m_shots} "
+                        f"vs_u200_wr={v_wr:.3f} vs_u200_draw={v_draw:.3f} vs_u200_shots={v_shots}",
+                        flush=True,
+                    )
                 if args.fail_fast_gates and upd < args.total_updates:
                     prune_reason = check_midrun_pruner_gate(audit_u, last_stats)
                     if prune_reason is not None:
@@ -1125,6 +1282,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pfsp-power", type=float, default=1.5)
     p.add_argument("--pfsp-eps", type=float, default=0.05)
     p.add_argument("--pfsp-min-envs-per-p", type=int, default=2)
+    # League-Lite 10v10 self-play flags (4 frozen + 2 current self + 2 RuleBot anchor)
+    p.add_argument("--league-lite", action="store_true")
+    p.add_argument("--league-frozen-envs", type=int, default=4)
+    p.add_argument("--league-self-envs", type=int, default=2)
+    p.add_argument("--league-rulebot-envs", type=int, default=2)
+    p.add_argument("--league-snapshot-wr-gate", type=float, default=0.60)
     return p.parse_args()
 
 
