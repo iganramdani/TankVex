@@ -1324,6 +1324,18 @@ def test_batch_a_python_rl_and_eval_fixes() -> None:
 def test_patch_minimal_1_pointer_counts_and_strict_kl() -> None:
     """Catching tests for Patch Minimal #1: pointer target_slot equivariance, normalized counts, strict masked KL-BC."""
     from training.mappo import strict_masked_kl_divergence
+    from training.models import (
+        ACTION_MASK_DIM,
+        ALLY_TOKEN_DIM,
+        CRITIC_TOKEN_DIM,
+        ENEMY_TOKEN_DIM,
+        GLOBAL_DIM,
+        HEAD_DIMS,
+        MAX_ALLY_SLOTS,
+        MAX_ENEMY_SLOTS,
+        SELF_DIM,
+        TERRAIN_DIM,
+    )
 
     torch.manual_seed(1234)
     actor = TankActorNet(entity_dim=48, hidden_dim=128)
