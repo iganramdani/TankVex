@@ -450,6 +450,64 @@ def compute_active_stuck_penalty(
     return (-applied).astype(np.float32), cap_hit
 
 
+class PFSPTracker:
+    """Stratified Prioritized Fictitious Self-Play opponent tracker over RuleBot personalities 1..4."""
+
+    PERSONALITIES = (1, 2, 3, 4)
+
+    def __init__(
+        self,
+        alpha: float = 0.05,
+        power: float = 1.5,
+        eps: float = 0.05,
+        min_envs_per_p: int = 2,
+    ) -> None:
+        self.alpha = float(alpha)
+        self.power = float(power)
+        self.eps = float(eps)
+        self.min_envs_per_p = int(min_envs_per_p)
+        self.ema_wr: Dict[int, float] = {p: 0.5 for p in self.PERSONALITIES}
+
+    def record_episode(self, personality: int, won: bool) -> None:
+        """Updates EMA win rate for `personality` (draws count as 0.0 non-win)."""
+        p = int(personality)
+        if p in self.ema_wr:
+            y = 1.0 if won else 0.0
+            self.ema_wr[p] = (1.0 - self.alpha) * self.ema_wr[p] + self.alpha * y
+
+    def weights(self) -> np.ndarray:
+        """Returns unnormalized PFSP weights w_i = (1 - wr_i)^power + eps for p=1..4."""
+        return np.array(
+            [(max(0.0, 1.0 - self.ema_wr[p]) ** self.power) + self.eps for p in self.PERSONALITIES],
+            dtype=np.float64,
+        )
+
+    def sample_next(
+        self, current_envs: List[int], replace_idx: int, rng: np.random.Generator
+    ) -> int:
+        """Samples next opponent personality while enforcing hard-floor `min_envs_per_p`."""
+        n_envs = len(current_envs)
+        counts = {p: 0 for p in self.PERSONALITIES}
+        for i, p in enumerate(current_envs):
+            if i != replace_idx and p in counts:
+                counts[p] += 1
+        w = self.weights()
+        if self.min_envs_per_p > 0 and 4 * self.min_envs_per_p <= n_envs:
+            deficit = [p for p in self.PERSONALITIES if counts[p] < self.min_envs_per_p]
+            if deficit:
+                # Pick under-represented personality with highest PFSP weight
+                best_p = max(deficit, key=lambda p: (self.min_envs_per_p - counts[p], w[p - 1]))
+                return int(best_p)
+        probs = w / w.sum()
+        return int(rng.choice(self.PERSONALITIES, p=probs))
+
+    def format_wr(self) -> str:
+        return (
+            f"B:{self.ema_wr[1]:.2f}/F:{self.ema_wr[2]:.2f}/"
+            f"D:{self.ema_wr[3]:.2f}/S:{self.ema_wr[4]:.2f}"
+        )
+
+
 def check_midrun_pruner_gate(
     audit: Dict[str, Any],
     last_stats: Optional[Dict[str, float]],
@@ -624,7 +682,15 @@ def train_m4(args: argparse.Namespace) -> None:
             raise FileNotFoundError(f"Resume checkpoint not found: {ckpt_path}")
         ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
         trainer.load_state_dict(ckpt)
-        print(f"[m4] Resumed from {ckpt_path} at update_step={trainer.update_step}", flush=True)
+        for pg in trainer.actor_opt.param_groups:
+            pg["lr"] = cfg.actor_lr
+        for pg in trainer.critic_opt.param_groups:
+            pg["lr"] = cfg.critic_lr
+        print(
+            f"[m4] Resumed from {ckpt_path} at update_step={trainer.update_step} "
+            f"actor_lr={cfg.actor_lr:.2e} critic_lr={cfg.critic_lr:.2e}",
+            flush=True,
+        )
 
     registry = CheckpointRegistry(Path(args.registry_dir))
     sim_commit = detect_sim_commit(REPO_ROOT)
@@ -761,6 +827,16 @@ def train_m4(args: argparse.Namespace) -> None:
 
         rng = np.random.default_rng(args.seed)
         env_personalities = [1 + (i % 4) for i in range(cfg.num_envs)]
+        pfsp = (
+            PFSPTracker(
+                alpha=args.pfsp_alpha,
+                power=args.pfsp_power,
+                eps=args.pfsp_eps,
+                min_envs_per_p=args.pfsp_min_envs_per_p,
+            )
+            if args.pfsp
+            else None
+        )
         seeds = [int(args.seed * 1000 + i) for i in range(cfg.num_envs)]
         obs = reset_mappo_rollout_envs(
             vec=vec,
@@ -891,7 +967,12 @@ def train_m4(args: argparse.Namespace) -> None:
                             ep_cap_hit_count += 1
                         ep_stuck_pen_acc[ei] = 0.0
                         h_state[ei].zero_()
-                        env_personalities[ei] = int(rng.integers(1, 5))
+                        if pfsp is not None:
+                            won = int(infos[ei].get("winner", -1)) == int(env_teams[ei])
+                            pfsp.record_episode(env_personalities[ei], won=won)
+                            env_personalities[ei] = pfsp.sample_next(env_personalities, ei, rng)
+                        else:
+                            env_personalities[ei] = int(rng.integers(1, 5))
                         comp_mode = HET_2V2_COMPS[int(rng.integers(0, len(HET_2V2_COMPS)))][0]
                         new_seed = int(rng.integers(1, 2**31 - 1))
                         reset_ob, _ = vec.envs[ei].reset(
@@ -936,6 +1017,7 @@ def train_m4(args: argparse.Namespace) -> None:
             r_stk_mean = r_stuck_sum / max(1, r_stuck_count)
             stk_trig_rate = r_stuck_trig_count / max(1, r_stuck_count)
             stk_cap_rate = ep_cap_hit_count / max(1, ep_done_count)
+            pfsp_str = f" pfsp_wr={pfsp.format_wr()}" if pfsp is not None else ""
             print(
                 f"M4_UPDATE step={int(stats['update_step'])} frozen={int(stats['actor_frozen'])} "
                 f"pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
@@ -945,7 +1027,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 f"klbc={stats['kl_bc']:.4f}({stats['kl_bc_coef']:.3f}) "
                 f"ent={stats['entropy']:.3f} r_win={stats['r_win_mean']:.4f} "
                 f"r_hp={stats['r_hp_mean']:.4f} r_ff={stats['r_ff_mean']:.4f} "
-                f"r_stk={r_stk_mean:.5f} stk_trig={stk_trig_rate:.4f} stk_cap={stk_cap_rate:.3f} "
+                f"r_stk={r_stk_mean:.5f} stk_trig={stk_trig_rate:.4f} stk_cap={stk_cap_rate:.3f}{pfsp_str} "
                 f"env_steps_s={env_steps_per_s:.1f} elapsed_s={elapsed:.1f}",
                 flush=True,
             )
@@ -1037,6 +1119,12 @@ def parse_args() -> argparse.Namespace:
     # v3.6 Python-only active-stuck penalty (averaged over alive controlled agents, capped per episode)
     p.add_argument("--stuck-penalty-weight", type=float, default=0.0)
     p.add_argument("--stuck-penalty-cap", type=float, default=0.0)
+    # Stratified PFSP opponent sampling
+    p.add_argument("--pfsp", action="store_true")
+    p.add_argument("--pfsp-alpha", type=float, default=0.05)
+    p.add_argument("--pfsp-power", type=float, default=1.5)
+    p.add_argument("--pfsp-eps", type=float, default=0.05)
+    p.add_argument("--pfsp-min-envs-per-p", type=int, default=2)
     return p.parse_args()
 
 

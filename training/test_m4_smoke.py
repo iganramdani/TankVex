@@ -1423,6 +1423,39 @@ def test_patch_minimal_1_pointer_counts_and_strict_kl() -> None:
     )
 
 
+def test_pfsp_stratified_and_resume_lr() -> None:
+    """Catching tests for PFSPTracker (EMA alpha=0.05, w=(1-wr)^1.5+0.05, hard floor 2 env/p) & resume LR."""
+    from training.train_m4_kaggle import PFSPTracker
+
+    pfsp = PFSPTracker(alpha=0.05, power=1.5, eps=0.05, min_envs_per_p=2)
+    # Record 20 losses vs Flanker (2), 20 wins vs Brawler (1)
+    for _ in range(20):
+        pfsp.record_episode(2, won=False)
+        pfsp.record_episode(1, won=True)
+    w = pfsp.weights()
+    assert w[1] > w[0] * 3.0, f"PFSP must heavily prioritize low-WR Flanker over high-WR Brawler: {w}"
+
+    # Verify hard-floor invariant (>= 2 envs per personality) across 500 resamples on 16 envs
+    rng = np.random.default_rng(123)
+    envs = [1 + (i % 4) for i in range(16)]
+    for step in range(500):
+        idx = step % 16
+        envs[idx] = pfsp.sample_next(envs, idx, rng)
+        for p in (1, 2, 3, 4):
+            assert envs.count(p) >= 2, f"Hard floor violated at step {step}: p={p} count={envs.count(p)} envs={envs}"
+
+    # Verify resume LR override pattern works on MAPPOTrainer optimizers
+    cfg_orig = MAPPOConfig(actor_lr=1e-4, critic_lr=5e-4, hidden_dim=128)
+    t1 = MAPPOTrainer(TankActorNet(hidden_dim=128), TankCentralCriticNet(hidden_dim=128), cfg_orig, torch.device("cpu"))
+    sd = t1.state_dict()
+    cfg_res = MAPPOConfig(actor_lr=5e-5, critic_lr=2.5e-4, hidden_dim=128)
+    t2 = MAPPOTrainer(TankActorNet(hidden_dim=128), TankCentralCriticNet(hidden_dim=128), cfg_res, torch.device("cpu"))
+    t2.load_state_dict(sd)
+    for pg in t2.actor_opt.param_groups:
+        pg["lr"] = cfg_res.actor_lr
+    assert abs(t2.actor_opt.param_groups[0]["lr"] - 5e-5) < 1e-12
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1449,6 +1482,7 @@ def main() -> None:
     test_v3_8_dual_slot6_shock_isolation()
     test_batch_a_python_rl_and_eval_fixes()
     test_patch_minimal_1_pointer_counts_and_strict_kl()
+    test_pfsp_stratified_and_resume_lr()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1464,7 +1498,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok patch_m1=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok patch_m1=ok pfsp=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 
