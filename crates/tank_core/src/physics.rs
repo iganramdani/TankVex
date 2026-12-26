@@ -14,14 +14,17 @@ use crate::state::{WorldState, MAX_PROJECTILES};
 pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction]) {
     state.tick += 1;
     state.events.clear();
+    if state.tick == 1 {
+        update_detection(state, map);
+    }
 
-    // 0. Sync LOS cell invalidation & update asymmetric per-team fog-of-war detection
-    update_detection(state, map);
-
-    // 1. Update tanks (movement + separation + fog-safe turret slew + firing)
+    // 1. Update tanks (movement + wall-sliding + separation + fog-safe turret slew + firing)
     for i in 0..state.active_tanks {
         state.fired_this_tick[i] = false;
         if !state.alive[i] || state.disabled[i] {
+            state.speed_mm_s[i] = 0;
+            state.rem_x[i] = 0;
+            state.rem_y[i] = 0;
             continue;
         }
         if state.reload_ticks[i] > 0 {
@@ -30,7 +33,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         let act = actions.get(i).copied().unwrap_or_default();
         let spec = spec_for(state.class[i]);
 
-        // Movement (physical execution of desired direction & speed magnitude)
+        // Movement (physical execution of desired direction & speed magnitude with footprint + axis wall-sliding)
         if !state.track_disabled(i) && act.move_dir < 8 {
             let desired_world_dir = state.hull_brads[i].wrapping_add((act.move_dir as u16) * 8192);
             let rel = angle_diff_brads(desired_world_dir, state.hull_brads[i]).abs();
@@ -77,26 +80,52 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             let dy = (ny_num / TICK_RATE_HZ as i64) as i32;
             state.rem_y[i] = (ny_num % TICK_RATE_HZ as i64) as i16;
 
-            let cand_x = (state.x_mm[i] + dx).clamp(5_000, MAP_WIDTH_MM - 5_000);
-            let cand_y = (state.y_mm[i] + dy).clamp(5_000, MAP_HEIGHT_MM - 5_000);
-            let gx = (cand_x / CELL_SIZE_MM).clamp(0, (GRID_W - 1) as i32) as usize;
-            let gy = (cand_y / CELL_SIZE_MM).clamp(0, (GRID_H - 1) as i32) as usize;
-            let blocked_by_tank = overlaps_other_tank(state, i, cand_x, cand_y);
-            if !map.is_blocked_cell(gx, gy) && !blocked_by_tank {
+            let r_fp = spec.separation_radius_mm;
+            let cur_x = state.x_mm[i];
+            let cur_y = state.y_mm[i];
+            let cand_x = (cur_x + dx).clamp(5_000, MAP_WIDTH_MM - 5_000);
+            let cand_y = (cur_y + dy).clamp(5_000, MAP_HEIGHT_MM - 5_000);
+
+            let can_full = !footprint_blocked(map, cand_x, cand_y, r_fp)
+                && !overlaps_other_tank(state, i, cand_x, cand_y);
+            if can_full {
                 state.x_mm[i] = cand_x;
                 state.y_mm[i] = cand_y;
                 state.stuck_ticks[i] = 0;
             } else {
-                state.stuck_ticks[i] = state.stuck_ticks[i].saturating_add(1);
+                // Axis-separated wall sliding
+                let can_x = cand_x != cur_x
+                    && !footprint_blocked(map, cand_x, cur_y, r_fp)
+                    && !overlaps_other_tank(state, i, cand_x, cur_y);
+                let can_y = cand_y != cur_y
+                    && !footprint_blocked(map, cur_x, cand_y, r_fp)
+                    && !overlaps_other_tank(state, i, cur_x, cand_y);
+                if can_x {
+                    state.x_mm[i] = cand_x;
+                    state.rem_y[i] = 0;
+                    state.stuck_ticks[i] = 0;
+                } else if can_y {
+                    state.y_mm[i] = cand_y;
+                    state.rem_x[i] = 0;
+                    state.stuck_ticks[i] = 0;
+                } else {
+                    state.speed_mm_s[i] = 0;
+                    state.rem_x[i] = 0;
+                    state.rem_y[i] = 0;
+                    state.stuck_ticks[i] = state.stuck_ticks[i].saturating_add(1);
+                }
             }
         } else {
             state.speed_mm_s[i] = 0;
+            state.rem_x[i] = 0;
+            state.rem_y[i] = 0;
             state.stuck_ticks[i] = 0;
         }
 
         // Turret slew toward target_slot using ONLY team fog-of-war / last-known memory (no omniscient leak)
         let my_team = (state.team[i] & 1) as usize;
         let mut desired_aim = state.turret_brads[i];
+        let mut has_valid_target = false;
         if act.target_slot < 10 {
             let tid_opt = find_enemy_by_slot(state, state.team[i], act.target_slot);
             if let Some(tid) = tid_opt.filter(|&t| {
@@ -107,6 +136,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                 let tx = state.enemy_last_x_mm[my_team][tid];
                 let ty = state.enemy_last_y_mm[my_team][tid];
                 desired_aim = atan2_brads((ty - state.y_mm[i]) as i64, (tx - state.x_mm[i]) as i64);
+                has_valid_target = true;
             }
         } else if act.target_slot == 10 {
             desired_aim = state.hull_brads[i];
@@ -116,8 +146,8 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         state.turret_turn_rem[i] = (t_num % TICK_RATE_HZ) as i16;
         state.turret_brads[i] = slew_toward(state.turret_brads[i], desired_aim, turret_step);
 
-        // Fire command gated strictly by physical legality (last shell resolves before ammo==0 disable)
-        if act.fire_cmd == 1 {
+        // Fire command gated strictly by physical legality + valid target
+        if act.fire_cmd == 1 && has_valid_target {
             let aim_err = angle_diff_brads(desired_aim, state.turret_brads[i]).abs();
             if check_fire_legality(state, i, aim_err) == crate::action::FireMaskReason::Legal {
                 if let Some(slot) = state.projectiles.iter().position(|p| !p.active) {
@@ -145,12 +175,21 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             continue;
         }
         let (x0, y0, x1, y1) = state.projectiles[pi].advance_tick();
+        if state.projectiles[pi].ticks_alive > 60
+            || x1 < 0
+            || x1 > MAP_WIDTH_MM as i64
+            || y1 < 0
+            || y1 > MAP_HEIGHT_MM as i64
+        {
+            state.projectiles[pi].active = false;
+            continue;
+        }
         let terrain_t = map.swept_segment_first_blocker_t_q15(x0, y0, x1, y1);
 
         let owner = state.projectiles[pi].owner_id as usize;
         let mut best: Option<(usize, crate::projectile::SweptHit)> = None;
         for ti in 0..state.active_tanks {
-            if ti == owner || !state.alive[ti] {
+            if ti == owner || !state.alive[ti] || state.disabled[ti] {
                 continue;
             }
             let dspec = spec_for(state.class[ti]);
@@ -219,10 +258,21 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             });
             let shooter_team = (p.team & 1) as usize;
             let victim_team = (state.team[ti] & 1) as usize;
+            if shooter_team == victim_team {
+                state.events.push(SimEvent {
+                    kind: EventKind::FriendlyFire,
+                    tick: state.tick,
+                    actor_id: p.owner_id,
+                    target_id: ti as u8,
+                    value: res.hp_damage,
+                });
+            }
             let other_team = 1 - victim_team;
             if state.hp[ti] <= 0 {
                 state.alive[ti] = false;
-                if state.enemy_visible[other_team][ti] || other_team == shooter_team {
+                if state.enemy_visible[other_team][ti]
+                    || (other_team == shooter_team && state.enemy_known[other_team][ti])
+                {
                     state.enemy_known[other_team][ti] = true;
                     state.enemy_last_x_mm[other_team][ti] = state.x_mm[ti];
                     state.enemy_last_y_mm[other_team][ti] = state.y_mm[ti];
@@ -239,7 +289,9 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             } else if state.track_disabled(ti) && state.gun_disabled(ti) {
                 state.disabled[ti] = true;
                 state.hp[ti] = 0;
-                if state.enemy_visible[other_team][ti] || other_team == shooter_team {
+                if state.enemy_visible[other_team][ti]
+                    || (other_team == shooter_team && state.enemy_known[other_team][ti])
+                {
                     state.enemy_known[other_team][ti] = true;
                     state.enemy_last_x_mm[other_team][ti] = state.x_mm[ti];
                     state.enemy_last_y_mm[other_team][ti] = state.y_mm[ti];
@@ -281,12 +333,34 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             }
         }
     }
+
+    // 4. End-of-tick LOS cell invalidation & asymmetric fog-of-war detection (zero 1-tick stale obs at 5 Hz)
+    update_detection(state, map);
+}
+
+fn footprint_blocked(map: &MapGrid, cx: i32, cy: i32, radius_mm: i32) -> bool {
+    let r = radius_mm.max(0);
+    let pts = [
+        (cx, cy),
+        (cx - r, cy - r),
+        (cx + r, cy - r),
+        (cx - r, cy + r),
+        (cx + r, cy + r),
+    ];
+    for (px, py) in pts {
+        let gx = (px / CELL_SIZE_MM).clamp(0, (GRID_W - 1) as i32) as usize;
+        let gy = (py / CELL_SIZE_MM).clamp(0, (GRID_H - 1) as i32) as usize;
+        if map.is_blocked_cell(gx, gy) {
+            return true;
+        }
+    }
+    false
 }
 
 fn update_detection(state: &mut WorldState, map: &MapGrid) {
     let n = state.active_tanks;
     state.los.sync_tank_cells(n, &state.x_mm, &state.y_mm);
-    let force_geom = (state.tick % 6) == 1;
+    let force_geom = state.tick.is_multiple_of(6);
 
     for team in 0..2usize {
         for e in 0..n {
@@ -305,7 +379,10 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                 let dist = distance_mm(state.x_mm[o], state.y_mm[o], state.x_mm[e], state.y_mm[e]);
                 let ospec = spec_for(state.class[o]);
                 let view_mm = ospec.view_range_mm as i64;
-                if state.fired_this_tick[e]
+                let recently_fired_reveal = state.fired_this_tick[e]
+                    || (state.last_fired_tick[e] > 0
+                        && state.tick.saturating_sub(state.last_fired_tick[e]) < 6);
+                if recently_fired_reveal
                     && dist <= FIRING_REVEAL_RANGE_MM
                     && state.los.query_or_update(
                         map,

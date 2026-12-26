@@ -28,7 +28,7 @@ pub fn check_fire_legality(
         FireMaskReason::NoAmmo
     } else if state.reload_ticks[tank_id] > 0 {
         FireMaskReason::Reloading
-    } else if aim_error_brads > AIM_TOLERANCE_BRADS {
+    } else if aim_error_brads.abs() > AIM_TOLERANCE_BRADS {
         FireMaskReason::AimErrorExceeded
     } else {
         FireMaskReason::Legal

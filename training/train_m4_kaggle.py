@@ -170,6 +170,20 @@ def build_team_slots(
     return env_teams, my_slots, my_rep_slot
 
 
+def canonicalize_critic_tokens(
+    critic_tokens: np.ndarray,
+    critic_mask: np.ndarray,
+    env_teams: np.ndarray,
+) -> np.ndarray:
+    """Canonicalize critic team bit (feature 14: 0=ally, 1=enemy) for mirrored Team-1 envs."""
+    out = critic_tokens.copy()
+    for ei in range(out.shape[0]):
+        if int(env_teams[ei]) == 1:
+            valid = critic_mask[ei] > 0.5
+            out[ei, valid, 14] = 1.0 - out[ei, valid, 14]
+    return out
+
+
 def slice_team_obs(
     obs: Dict[str, np.ndarray],
     my_slots: np.ndarray,
@@ -442,15 +456,19 @@ def check_midrun_pruner_gate(
     min_fire: float = 0.002,
     max_ammo0: int = 30,
     min_ev: float = -0.5,
+    max_stuck: float = 0.35,
 ) -> Optional[str]:
     """Stage 3 mid-run pruner (e.g. u00050) to abort dead/collapsed arms early."""
     fire = float(audit.get("fire_utilization_rate", 0.0))
     ammo0 = int(audit.get("disabled_by_ammo_count", 0))
+    stuck = float(audit.get("stuck_step_rate", 0.0))
     reasons: List[str] = []
     if fire < min_fire:
         reasons.append(f"fire={fire:.4f}<{min_fire:.4f}")
     if ammo0 >= max_ammo0:
         reasons.append(f"ammo0={ammo0}>={max_ammo0}")
+    if stuck > max_stuck:
+        reasons.append(f"stuck={stuck:.4f}>{max_stuck:.2f}")
     if last_stats is not None:
         ev = float(last_stats.get("explained_variance", 0.0))
         if not math.isfinite(ev) or ev < min_ev:
@@ -505,6 +523,7 @@ def run_and_register_gauntlet(
     gate = evaluate_promotion_gate(
         metrics,
         prev_champion_wr=metrics["vs_prev_champion_win_rate"],
+        behavior_audit=audit,
     )
     if rule_bot_personalities is not None:
         gate["promoted"] = False
@@ -557,7 +576,7 @@ def run_and_register_gauntlet(
         from training.export_onnx import export_and_benchmark
 
         onnx_out = manifest_path.parent / "tank_actor_b20_fp32.onnx"
-        export_and_benchmark(onnx_out, batch_size=20, hidden_dim=cfg.hidden_dim)
+        export_and_benchmark(onnx_out, batch_size=20, hidden_dim=cfg.hidden_dim, actor=trainer.actor)
     return metrics, audit, gate, manifest_path
 
 
@@ -749,7 +768,7 @@ def train_m4(args: argparse.Namespace) -> None:
             seeds=seeds,
             env_personalities=env_personalities,
             phase_id=2.0,
-            ff_weight=1.0,
+            ff_weight=cfg.ff_weight,
         )
         h_state = torch.zeros(
             (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
@@ -771,8 +790,8 @@ def train_m4(args: argparse.Namespace) -> None:
                     obs, my_slots
                 )
 
-                c_tok = obs["critic_tokens"]
                 c_msk = obs["critic_mask"].astype(np.float32)
+                c_tok = canonicalize_critic_tokens(obs["critic_tokens"], c_msk, env_teams)
                 c_glb = obs["global_vec"][env_idx_1d, my_rep_slot]
 
                 h_in_np = h_state.detach().cpu().numpy()
@@ -879,7 +898,7 @@ def train_m4(args: argparse.Namespace) -> None:
                             comp_mode=comp_mode,
                             n_per_team=cfg.n_per_team,
                             phase_id=2.0,
-                            ff_weight=1.0,
+                            ff_weight=cfg.ff_weight,
                             opponent=f"rule_bot_{env_personalities[ei]}",
                         )
                         for k in next_obs:
@@ -887,10 +906,14 @@ def train_m4(args: argparse.Namespace) -> None:
                 obs = next_obs
 
             with torch.no_grad():
+                last_c_msk = obs["critic_mask"].astype(np.float32)
+                last_c_tok = canonicalize_critic_tokens(
+                    obs["critic_tokens"], last_c_msk, env_teams
+                )
                 last_val = (
                     trainer.critic(
-                        torch.as_tensor(obs["critic_tokens"], device=device),
-                        torch.as_tensor(obs["critic_mask"], dtype=torch.float32, device=device),
+                        torch.as_tensor(last_c_tok, device=device),
+                        torch.as_tensor(last_c_msk, dtype=torch.float32, device=device),
                         torch.as_tensor(
                             obs["global_vec"][env_idx_1d, my_rep_slot], device=device
                         ),

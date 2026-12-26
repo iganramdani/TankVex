@@ -4,11 +4,11 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use tank_core::action::{FireMaskReason, TankAction};
+use tank_core::action::{FireMaskReason, TankAction, AIM_TOLERANCE_BRADS};
 use tank_core::class_table::{spec_for, TankClass};
 use tank_core::event::EventKind;
 use tank_core::execution::check_fire_legality;
-use tank_core::fixed::{lut_cos_q15, lut_sin_q15};
+use tank_core::fixed::{angle_diff_brads, atan2_brads, lut_cos_q15, lut_sin_q15};
 use tank_core::map::{MapGrid, MAP_HEIGHT_MM, MAP_WIDTH_MM};
 use tank_core::observation::{
     build_observation, TankObservation, ALLY_TOKEN_DIM, ENEMY_TOKEN_DIM, GLOBAL_DIM,
@@ -364,11 +364,47 @@ unsafe fn export_obs_and_masks(env: &mut TankEnvHandle, out: &mut TankObsBuffers
         am[22] = if can_act { 1 } else { 0 }; // Scan Front
         am[23] = 1; // Hold Turret is always legal
 
-        // Fire legality (physical gun/ammo/reload check; aim error enforced per-tick in step_world)
-        let reason = check_fire_legality(&env.state, i, 0);
+        // Fire legality (synced with Batch A #3: requires valid fog-safe target + real aim_error)
+        let my_team = env.state.team[i] as usize;
+        let mut min_aim_err = i32::MAX;
+        for e in 0..active {
+            if env.state.team[e] as usize == my_team {
+                continue;
+            }
+            let vis = env.state.enemy_visible[my_team][e] && env.state.alive[e];
+            let remembered = env.state.enemy_known[my_team][e]
+                && env.state.enemy_last_alive[my_team][e]
+                && env.state.enemy_memory_age[my_team][e] <= 150;
+            if !vis && !remembered {
+                continue;
+            }
+            let (tx, ty) = if vis {
+                (env.state.x_mm[e], env.state.y_mm[e])
+            } else {
+                (
+                    env.state.enemy_last_x_mm[my_team][e],
+                    env.state.enemy_last_y_mm[my_team][e],
+                )
+            };
+            let desired = atan2_brads(
+                (ty - env.state.y_mm[i]) as i64,
+                (tx - env.state.x_mm[i]) as i64,
+            );
+            let err = angle_diff_brads(desired, env.state.turret_brads[i]).abs();
+            if err < min_aim_err {
+                min_aim_err = err;
+            }
+        }
+        let has_valid_target = min_aim_err != i32::MAX;
+        let effective_aim_err = if has_valid_target {
+            min_aim_err
+        } else {
+            AIM_TOLERANCE_BRADS + 1
+        };
+        let reason = check_fire_legality(&env.state, i, effective_aim_err);
         s_fire_reasons[i] = fire_reason_to_u8(reason);
         am[24] = 1; // Hold fire is always legal
-        am[25] = if can_act && reason == FireMaskReason::Legal {
+        am[25] = if can_act && has_valid_target && reason == FireMaskReason::Legal {
             1
         } else {
             0
@@ -583,16 +619,21 @@ pub unsafe extern "C" fn tank_env_step(
         let hp_before = [team_hp_sum(&env.state, 0), team_hp_sum(&env.state, 1)];
         let mut ff_events_team = [0u32; 2];
 
-        for _ in 0..ticks_per_step {
-            let map = &env.maps[env.active_map_idx];
-            step_world(&mut env.state, map, &env.actions_scratch[..active]);
-            for ev in env.state.events.as_slice() {
-                if ev.kind == EventKind::FriendlyFire {
-                    let aid = ev.actor_id as usize;
-                    if aid < active {
-                        let t = (env.state.team[aid] & 1) as usize;
-                        ff_events_team[t] = ff_events_team[t].saturating_add(1);
+        if evaluate_match_status(&env.state).0 == 0 {
+            for _ in 0..ticks_per_step {
+                let map = &env.maps[env.active_map_idx];
+                step_world(&mut env.state, map, &env.actions_scratch[..active]);
+                for ev in env.state.events.as_slice() {
+                    if ev.kind == EventKind::FriendlyFire {
+                        let aid = ev.actor_id as usize;
+                        if aid < active {
+                            let t = (env.state.team[aid] & 1) as usize;
+                            ff_events_team[t] = ff_events_team[t].saturating_add(1);
+                        }
                     }
+                }
+                if evaluate_match_status(&env.state).0 != 0 {
+                    break;
                 }
             }
         }
@@ -690,7 +731,7 @@ pub unsafe extern "C" fn tank_env_rule_bot_actions(
         let out = slice::from_raw_parts_mut(out_actions_u8, out_actions_len);
         for i in 0..active {
             let p = match personality_mode {
-                0 => RuleBotPersonality::ALL[i % 4],
+                0 => RuleBotPersonality::ALL[(i / 2) % 4],
                 1 => RuleBotPersonality::Brawler,
                 2 => RuleBotPersonality::Flanker,
                 3 => RuleBotPersonality::Defensive,

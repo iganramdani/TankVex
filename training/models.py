@@ -101,9 +101,9 @@ class TankActorNet(nn.Module):
         global_vec: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Encodes [N, ...] local fog-safe observations into fused GRU input and alive mask."""
-        # Class one-hot is at self_vec[:, 19:23]; alive flag is at self_vec[:, 11:12]
+        # Class one-hot is at self_vec[:, 19:23]; alive=11, disabled=12
         cls_emb = self.class_proj(self_vec[:, 19:23])
-        alive_mask = self_vec[:, 11:12]
+        alive_mask = self_vec[:, 11:12] * (1.0 - self_vec[:, 12:13])
 
         s_feat = self.self_enc(torch.cat([self_vec, terrain, global_vec, cls_emb], dim=-1))
         a_feat = masked_mean_max_pool(self.ally_enc(ally_tokens), ally_mask)

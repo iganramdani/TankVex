@@ -168,6 +168,7 @@ impl WorldState {
             h.write_i32(self.gun_hp[i]);
             h.write_u16(self.idle_ticks[i]);
             h.write_u16(self.stuck_ticks[i]);
+            h.write_u8(self.fired_this_tick[i] as u8);
             h.write_u32(self.last_fired_tick[i]);
             for t in 0..2 {
                 h.write_u8(self.enemy_visible[t][i] as u8);
@@ -182,10 +183,17 @@ impl WorldState {
         for p in &self.projectiles {
             h.write_u8(p.active as u8);
             if p.active {
+                h.write_u8(p.owner_id);
+                h.write_u8(p.team);
+                h.write_u8(p.class as u8);
                 h.write_i64(p.x_um);
                 h.write_i64(p.y_um);
                 h.write_i64(p.rem_x);
                 h.write_i64(p.rem_y);
+                h.write_i64(p.vx_um_s);
+                h.write_i64(p.vy_um_s);
+                h.write_i32(p.origin_x_mm);
+                h.write_i32(p.origin_y_mm);
                 h.write_u16(p.heading_brads);
                 h.write_u16(p.ticks_alive);
             }

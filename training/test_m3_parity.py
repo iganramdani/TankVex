@@ -4,8 +4,8 @@ Runs in GitHub Actions CI immediately after `cargo build --release -p tank_ffi`:
 1. Verifies C ABI version & Obs Schema v1.2 layout contract.
 2. Verifies zero fog-of-war leak in exported FFI observation buffers.
 3. Verifies exact 64-bit `state_hash` parity vs Rust `m1_bench` across 14,400 ticks:
-   - dummy_action: 0x8547850fa7d6d50b
-   - rule_bot_4p : 0x8907b5eccba41077
+   - dummy_action: 0x7426ba8002665cdc
+   - rule_bot_4p : 0x8d086d700ee0dcbb
 4. Verifies vectorized rollout (`TankVexVecEnv`), action masks, decomposed rewards, and metadata.
 5. Measures FFI throughput (`ticks/s`, `matches/hour`, `ffi_overhead_us`).
 """
@@ -29,8 +29,8 @@ from training.env_ffi import (  # noqa: E402
     TankVexVecEnv,
 )
 
-EXPECTED_DUMMY_HASH = 0x8547850FA7D6D50B
-EXPECTED_RULEBOT_HASH = 0x8907B5ECCBA41077
+EXPECTED_DUMMY_HASH = 0x7426BA8002665CDC
+EXPECTED_RULEBOT_HASH = 0xC7018A0FEAB38CCB
 
 
 def test_parity_and_throughput() -> None:

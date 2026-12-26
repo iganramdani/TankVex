@@ -146,6 +146,7 @@ def run_mirrored_match(
 
     fire_cmd_steps = 0
     fire_legal_steps = 0
+    actual_shots_fired = 0
     stuck_steps = 0
     active_stuck_steps = 0
     alive_tank_steps = 0
@@ -169,12 +170,16 @@ def run_mirrored_match(
         my_act_np = my_act.cpu().numpy().astype(np.uint8)
         actions[my_idx] = my_act_np
 
+        prev_ammo = [float(obs["self_vec"][tid, 9]) for tid in my_idx]
+        prev_alive = [
+            obs["self_vec"][tid, 11] > 0.5 and obs["self_vec"][tid, 12] < 0.5 for tid in my_idx
+        ]
         for local_k, tid in enumerate(my_idx):
             sv = obs["self_vec"][tid]
             cls_idx = int(np.argmax(sv[19:23]))
             cls_name = CLASS_NAMES[cls_idx] if cls_idx < 4 else "Light"
             class_total_steps[cls_name] += 1
-            if sv[11] > 0.5 and sv[12] < 0.5:
+            if prev_alive[local_k]:
                 alive_tank_steps += 1
                 class_survival_steps[cls_name] += 1
                 if obs["action_masks"][tid, 25] == 1:
@@ -187,6 +192,9 @@ def run_mirrored_match(
                         active_stuck_steps += 1
 
         obs, _, done, info = env.step(actions, ticks_per_step=6)
+        for local_k, tid in enumerate(my_idx):
+            if prev_alive[local_k] and prev_ammo[local_k] - float(obs["self_vec"][tid, 9]) > 1e-6:
+                actual_shots_fired += 1
         if done:
             break
 
@@ -215,6 +223,7 @@ def run_mirrored_match(
         "state_hash": f"{int(info['state_hash']):#018x}",
         "fire_cmd_steps": fire_cmd_steps,
         "fire_legal_steps": fire_legal_steps,
+        "actual_shots_fired": actual_shots_fired,
         "stuck_steps": stuck_steps,
         "active_stuck_steps": active_stuck_steps,
         "alive_tank_steps": alive_tank_steps,
@@ -283,6 +292,7 @@ def _run_batched_matches(
     active = [True] * m
     fire_cmd = [0] * m
     fire_legal = [0] * m
+    actual_shots = [0] * m
     stuck = [0] * m
     active_stuck = [0] * m
     alive_steps = [0] * m
@@ -341,12 +351,16 @@ def _run_batched_matches(
                 slot_my_act = vec.envs[i].rule_bot_actions(personality_mode=rb_my_p)[my_idx].copy()
             actions[my_idx] = slot_my_act
 
+            prev_ammo = [float(obs["self_vec"][tid, 9]) for tid in my_idx]
+            prev_alive = [
+                obs["self_vec"][tid, 11] > 0.5 and obs["self_vec"][tid, 12] < 0.5 for tid in my_idx
+            ]
             for local_k, tid in enumerate(my_idx):
                 sv = obs["self_vec"][tid]
                 cls_idx = int(np.argmax(sv[19:23]))
                 cls_name = CLASS_NAMES[cls_idx] if cls_idx < 4 else "Light"
                 cls_tot[i][cls_name] += 1
-                if sv[11] > 0.5 and sv[12] < 0.5:
+                if prev_alive[local_k]:
                     alive_steps[i] += 1
                     cls_surv[i][cls_name] += 1
                     if obs["action_masks"][tid, 25] == 1:
@@ -359,6 +373,12 @@ def _run_batched_matches(
                             active_stuck[i] += 1
 
             next_ob, _, done, info = vec.envs[i].step(actions, ticks_per_step=6)
+            for local_k, tid in enumerate(my_idx):
+                if (
+                    prev_alive[local_k]
+                    and prev_ammo[local_k] - float(next_ob["self_vec"][tid, 9]) > 1e-6
+                ):
+                    actual_shots[i] += 1
             obs_list[i] = next_ob
             info_list[i] = info
             if done:
@@ -398,6 +418,7 @@ def _run_batched_matches(
                 "state_hash": f"{int(info['state_hash']):#018x}",
                 "fire_cmd_steps": fire_cmd[i],
                 "fire_legal_steps": fire_legal[i],
+                "actual_shots_fired": actual_shots[i],
                 "stuck_steps": stuck[i],
                 "active_stuck_steps": active_stuck[i],
                 "alive_tank_steps": alive_steps[i],
@@ -435,8 +456,8 @@ def evaluate_gauntlet(
     rule_specs: List[Dict[str, Any]] = []
     for pi, (p_name, p_id) in enumerate(PERSONALITIES.items()):
         for si, seed in enumerate(seeds):
-            comp_mode, _ = comps[si % len(comps)]
             map_id = si % 3
+            comp_mode, _ = comps[(si // 3 + pi) % len(comps)]
             rb_my_p = rb_tuple[(pi + si) % len(rb_tuple)] if rb_tuple is not None else None
             for side in (0, 1):
                 spec_row: Dict[str, Any] = {
@@ -483,6 +504,7 @@ def evaluate_gauntlet(
     tot_dur = 0.0
     tot_fire_cmd = 0
     tot_fire_legal = 0
+    tot_actual_shots = 0
     tot_stuck = 0
     tot_active_stuck = 0
     tot_alive_steps = 0
@@ -514,6 +536,7 @@ def evaluate_gauntlet(
                 tot_dur += res["duration_s"]
                 tot_fire_cmd += res["fire_cmd_steps"]
                 tot_fire_legal += res["fire_legal_steps"]
+                tot_actual_shots += res["actual_shots_fired"]
                 tot_stuck += res["stuck_steps"]
                 tot_active_stuck += res["active_stuck_steps"]
                 tot_alive_steps += res["alive_tank_steps"]
@@ -598,6 +621,8 @@ def evaluate_gauntlet(
     }
     behavior_audit = {
         "fire_utilization_rate": tot_fire_cmd / max(1, tot_fire_legal),
+        "actual_shots_fired": tot_actual_shots,
+        "actual_fire_rate": tot_actual_shots / max(1, tot_fire_legal),
         "stuck_step_rate": tot_stuck / max(1, tot_alive_steps),
         "active_stuck_step_rate": tot_active_stuck / max(1, tot_alive_steps),
         "disabled_by_ammo_count": tot_ammo0_disabled,

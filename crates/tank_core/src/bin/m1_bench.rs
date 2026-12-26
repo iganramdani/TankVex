@@ -105,6 +105,7 @@ fn main() {
     let mut obs_ns_total = 0u128;
     let mut decision_steps = 0u64;
 
+    let mut executed_ticks = 0u32;
     let t1 = Instant::now();
     for tick in 0..ticks {
         if tick % 6 == 0 {
@@ -116,14 +117,29 @@ fn main() {
             decision_steps += 1;
 
             for (i, act) in actions.iter_mut().enumerate().take(s2.active_tanks) {
-                let p = RuleBotPersonality::ALL[i % 4];
+                let p = RuleBotPersonality::ALL[(i / 2) % 4];
                 *act = decide_action(&s2, &map, i, p);
             }
         }
         step_world(&mut s2, &map, &actions);
+        executed_ticks += 1;
+        let mut alive0 = 0u8;
+        let mut alive1 = 0u8;
+        for i in 0..s2.active_tanks {
+            if s2.alive[i] && !s2.disabled[i] {
+                if s2.team[i] == 0 {
+                    alive0 += 1;
+                } else {
+                    alive1 += 1;
+                }
+            }
+        }
+        if alive0 == 0 || alive1 == 0 {
+            break;
+        }
     }
     let secs2 = t1.elapsed().as_secs_f64();
-    let tps2 = (ticks as f64) / secs2.max(1e-9);
+    let tps2 = (executed_ticks as f64) / secs2.max(1e-9);
     let obs_us = (obs_ns_total as f64 / decision_steps.max(1) as f64) / 1_000.0;
     println!(
         "2026-12-25,{},v1.2-LOCKED,{},{},{},{},stable,release,thin,{},{},10v10,rule_bot_4p,5hz_cache,true,{},{:.4},{:.1},{:.2},0,0,hash={:#018x}",
@@ -134,7 +150,7 @@ fn main() {
         std::env::consts::OS,
         std::env::consts::ARCH,
         map.map_id,
-        ticks,
+        executed_ticks,
         secs2,
         tps2,
         obs_us,

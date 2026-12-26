@@ -470,3 +470,113 @@ fn test_stuck_ticks_semantics_reset_on_stop_and_track_disabled() {
         "Track-disabled tank not attempting valid movement must reset stuck_ticks"
     );
 }
+
+#[test]
+fn test_batch_a_aim_error_abs_and_valid_target_fire() {
+    use tank_core::action::FireMaskReason;
+    use tank_core::execution::check_fire_legality;
+
+    let map_raw = include_str!("../../../assets/maps/dust_valley_v1.json");
+    let map = MapGrid::from_json_str(map_raw).unwrap();
+    let mut s = WorldState::new(11);
+    s.spawn_tank(0, TankClass::Medium, 300_000, 300_000, 0);
+    s.spawn_tank(1, TankClass::Light, 380_000, 300_000, 32_768);
+
+    assert_eq!(
+        check_fire_legality(&s, 0, -5_000),
+        FireMaskReason::AimErrorExceeded
+    );
+    assert_eq!(check_fire_legality(&s, 0, -100), FireMaskReason::Legal);
+
+    let ammo_before = s.ammo[0];
+    let acts = [
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 10,
+            fire_cmd: 1,
+        },
+        TankAction::default(),
+    ];
+    step_world(&mut s, &map, &acts);
+    assert_eq!(
+        s.ammo[0], ammo_before,
+        "Blind fire on ScanFront must be blocked"
+    );
+}
+
+#[test]
+fn test_batch_a_friendly_fire_emit_and_disabled_hit_ignored() {
+    use tank_core::event::EventKind;
+    use tank_core::projectile::Projectile;
+
+    let map_raw = include_str!("../../../assets/maps/dust_valley_v1.json");
+    let map = MapGrid::from_json_str(map_raw).unwrap();
+    let mut s = WorldState::new(12);
+    s.spawn_tank(0, TankClass::Medium, 300_000, 300_000, 0);
+    s.spawn_tank(0, TankClass::Light, 310_000, 300_000, 0);
+    s.projectiles[0] = Projectile::spawn(0, 0, TankClass::Medium, 300_000, 300_000, 0);
+    step_world(&mut s, &map, &[TankAction::default(); 2]);
+    assert!(
+        s.events
+            .as_slice()
+            .iter()
+            .any(|e| e.kind == EventKind::FriendlyFire && e.actor_id == 0 && e.target_id == 1),
+        "FriendlyFire event must be emitted when hitting teammate"
+    );
+
+    let mut s2 = WorldState::new(13);
+    s2.spawn_tank(0, TankClass::Medium, 300_000, 300_000, 0);
+    s2.spawn_tank(1, TankClass::Light, 310_000, 300_000, 32_768);
+    s2.disabled[1] = true;
+    s2.projectiles[0] = Projectile::spawn(0, 0, TankClass::Medium, 300_000, 300_000, 0);
+    step_world(&mut s2, &map, &[TankAction::default(); 2]);
+    assert!(
+        s2.projectiles[0].active,
+        "Projectile should pass through already-disabled tank without hitting it"
+    );
+}
+
+#[test]
+fn test_batch_a_hash_completeness_and_rulebot_fire_legality() {
+    use tank_core::class_table::class_table_hash;
+    use tank_core::projectile::Projectile;
+    use tank_core::rule_bot::{decide_action, RuleBotPersonality};
+
+    let map_raw = include_str!("../../../assets/maps/dust_valley_v1.json");
+    let map = MapGrid::from_json_str(map_raw).unwrap();
+    assert_ne!(class_table_hash(), 0);
+
+    let mut s = WorldState::new(14);
+    s.spawn_tank(0, TankClass::Medium, 300_000, 300_000, 0);
+    s.spawn_tank(1, TankClass::Light, 380_000, 300_000, 32_768);
+    let h0 = s.state_hash();
+    s.fired_this_tick[0] = true;
+    assert_ne!(
+        s.state_hash(),
+        h0,
+        "state_hash must include fired_this_tick"
+    );
+    s.fired_this_tick[0] = false;
+
+    s.projectiles[0] = Projectile::spawn(0, 0, TankClass::Medium, 300_000, 300_000, 0);
+    let hp0 = s.state_hash();
+    s.projectiles[0].owner_id = 1;
+    assert_ne!(
+        s.state_hash(),
+        hp0,
+        "state_hash must include projectile owner_id"
+    );
+
+    s.enemy_visible[0][1] = true;
+    s.enemy_known[0][1] = true;
+    s.enemy_last_x_mm[0][1] = 380_000;
+    s.enemy_last_y_mm[0][1] = 300_000;
+    s.enemy_last_alive[0][1] = true;
+    s.reload_ticks[0] = 30;
+    let act = decide_action(&s, &map, 0, RuleBotPersonality::Brawler);
+    assert_eq!(
+        act.fire_cmd, 0,
+        "RuleBot must not emit fire_cmd=1 while reloading"
+    );
+}

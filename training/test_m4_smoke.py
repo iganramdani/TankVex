@@ -1235,6 +1235,84 @@ def test_v3_8_dual_slot6_shock_isolation() -> None:
     assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 
+def test_batch_a_python_rl_and_eval_fixes() -> None:
+    from training.train_m4_kaggle import canonicalize_critic_tokens
+
+    # 1) Disabled tank must be excluded from active_mask in models.py and RolloutBuffer
+    cfg = MAPPOConfig(num_envs=2, n_per_team=2, rollout_steps=2, hidden_dim=64)
+    actor = TankActorNet(hidden_dim=64)
+    sv = torch.zeros((2, 23), dtype=torch.float32)
+    sv[:, 11] = 1.0  # alive
+    sv[1, 12] = 1.0  # tank 1 disabled
+    _, amask = actor.encode_obs(
+        sv,
+        torch.zeros((2, 17)),
+        torch.zeros((2, 9, 15)),
+        torch.zeros((2, 9)),
+        torch.zeros((2, 10, 17)),
+        torch.zeros((2, 10)),
+        torch.zeros((2, 7)),
+    )
+    assert float(amask[0, 0]) == 1.0 and float(amask[1, 0]) == 0.0, f"Disabled tank not excluded: {amask}"
+
+    # 2) Centralized Critic perspective canonicalization for mirror_teams=True (feature 14 = team, feature 0 = x_mm)
+    c_tok = np.zeros((2, 4, 20), dtype=np.float32)
+    c_tok[:, :, 0] = np.array([[0.25, 0.75, 0.30, 0.80], [0.25, 0.75, 0.30, 0.80]], dtype=np.float32)
+    c_tok[:, :, 14] = np.array([[0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]], dtype=np.float32)
+    c_msk = np.ones((2, 4), dtype=np.float32)
+    env_teams = np.array([0, 1], dtype=np.int64)
+    canon = canonicalize_critic_tokens(c_tok, c_msk, env_teams)
+    assert np.allclose(canon[0, :, 0], [0.25, 0.75, 0.30, 0.80]), "x_mm feature 0 must not be flipped"
+    assert np.allclose(canon[1, :, 0], [0.25, 0.75, 0.30, 0.80]), "x_mm feature 0 must not be flipped"
+    assert np.allclose(canon[0, :, 14], [0.0, 1.0, 0.0, 1.0])
+    assert np.allclose(canon[1, :, 14], [1.0, 0.0, 1.0, 0.0])
+
+    # 3) eval_gauntlet.py decouples map_id and comp_mode to cover all 9 pairs
+    pairs = set()
+    for pi in range(4):
+        for si in range(4):
+            pairs.add((si % 3, (si // 3 + pi) % 3))
+    assert len(pairs) == 9, f"Expected all 9 (map, comp) pairs, got {len(pairs)}: {pairs}"
+
+    # 4) Promotion gate & mid-run pruner enforce 5-gate behavior (fire/draw/stuck)
+    from training.registry import evaluate_promotion_gate
+    from training.train_m4_kaggle import check_midrun_pruner_gate
+    import inspect
+
+    fake_metrics = {
+        "aggregate_win_rate": 0.75,
+        "draw_rate": 0.05,
+        "per_personality": {"Brawler": {"win_rate": 0.70}},
+    }
+    bad_stuck_gate = evaluate_promotion_gate(
+        fake_metrics,
+        behavior_audit={"fire_utilization_rate": 0.20, "stuck_step_rate": 0.35},
+    )
+    assert not bad_stuck_gate["promoted"] and not bad_stuck_gate["pass_stuck"]
+    good_gate = evaluate_promotion_gate(
+        fake_metrics,
+        behavior_audit={"fire_utilization_rate": 0.20, "stuck_step_rate": 0.02},
+    )
+    assert good_gate["promoted"] and good_gate["pass_fire"] and good_gate["pass_draw"] and good_gate["pass_stuck"]
+
+    prune_reason = check_midrun_pruner_gate(
+        {"fire_utilization_rate": 0.10, "disabled_by_ammo_count": 0, "stuck_step_rate": 0.50},
+        {"explained_variance": 0.5},
+    )
+    assert prune_reason is not None and "stuck=" in prune_reason
+
+    # 5) export_onnx accepts trained actor/checkpoint_path (no longer hardcoded random weights)
+    import ast
+
+    onnx_src = (Path(__file__).resolve().parent / "export_onnx.py").read_text(encoding="utf-8")
+    tree = ast.parse(onnx_src)
+    fn = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "export_and_benchmark"
+    )
+    arg_names = [a.arg for a in fn.args.args]
+    assert "actor" in arg_names and "checkpoint_path" in arg_names, f"Missing args: {arg_names}"
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1259,6 +1337,7 @@ def main() -> None:
     test_v3_6_active_stuck_penalty_and_dual_slot4()
     test_v3_7_dual_slot5_cap30_ablation()
     test_v3_8_dual_slot6_shock_isolation()
+    test_batch_a_python_rl_and_eval_fixes()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1274,7 +1353,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

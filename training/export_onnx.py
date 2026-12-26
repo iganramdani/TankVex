@@ -11,7 +11,7 @@ import argparse
 import statistics
 import time
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 import numpy as np
 import onnx
@@ -40,6 +40,7 @@ def make_dummy_inputs(batch_size: int = 20, hidden_dim: int = 128) -> tuple:
     torch.manual_seed(42)
     self_vec = torch.randn(batch_size, SELF_DIM, dtype=torch.float32)
     self_vec[:, 11] = 1.0  # alive
+    self_vec[:, 12] = 0.0  # not disabled
     self_vec[:, 19:23] = 0.0
     self_vec[:, 19] = 1.0  # Light class one-hot
     terrain = torch.randint(0, 2, (batch_size, TERRAIN_DIM)).to(torch.float32)
@@ -68,9 +69,20 @@ def export_and_benchmark(
     hidden_dim: int = 128,
     iters: int = 200,
     warmup: int = 30,
+    actor: Optional[TankActorNet] = None,
+    checkpoint_path: Optional[Path] = None,
 ) -> Dict[str, float]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    actor = TankActorNet(hidden_dim=hidden_dim).eval()
+    if actor is not None:
+        export_actor = TankActorNet(hidden_dim=hidden_dim).eval()
+        export_actor.load_state_dict({k: v.detach().cpu() for k, v in actor.state_dict().items()})
+    else:
+        export_actor = TankActorNet(hidden_dim=hidden_dim).eval()
+        if checkpoint_path is not None:
+            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+            sd = ckpt["actor_state_dict"] if isinstance(ckpt, dict) and "actor_state_dict" in ckpt else ckpt
+            export_actor.load_state_dict(sd)
+    actor = export_actor
     params = count_parameters(actor)
     dummy = make_dummy_inputs(batch_size=batch_size, hidden_dim=hidden_dim)
 
@@ -163,8 +175,15 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=20)
     parser.add_argument("--hidden", type=int, default=128)
     parser.add_argument("--iters", type=int, default=200)
+    parser.add_argument("--checkpoint", type=Path, default=None)
     args = parser.parse_args()
-    export_and_benchmark(args.out, batch_size=args.batch, hidden_dim=args.hidden, iters=args.iters)
+    export_and_benchmark(
+        args.out,
+        batch_size=args.batch,
+        hidden_dim=args.hidden,
+        iters=args.iters,
+        checkpoint_path=args.checkpoint,
+    )
 
 
 if __name__ == "__main__":

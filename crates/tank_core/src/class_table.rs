@@ -167,6 +167,11 @@ pub fn class_table_hash() -> u64 {
         h.write_u16(s.ammo_max);
         h.write_i32(s.half_length_mm);
         h.write_i32(s.half_width_mm);
+        h.write_i32(s.turret_radius_mm);
+        h.write_i32(s.height_mm);
+        h.write_i32(s.separation_radius_mm);
+        h.write_i32(s.hull_turn_brads_s);
+        h.write_i32(s.turret_turn_brads_s);
         h.write_i64(s.class_weight_x10);
     }
     h.finish()

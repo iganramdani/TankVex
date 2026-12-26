@@ -136,7 +136,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         let mut bufs = OwnedBuffers::new();
         let mut info = TankStepInfo::default();
 
-        // 1. Dummy action 14,400-tick exact hash parity (0x8547850fa7d6d50b)
+        // 1. Dummy action 14,400-tick exact hash parity (0x7426ba8002665cdc)
         let mut obs = bufs.obs_mut();
         assert_eq!(
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs, &mut info),
@@ -144,6 +144,13 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         );
         assert!(bufs.obs_enemy_mask.iter().all(|&m| m == 0));
         assert!(bufs.obs_enemy.iter().all(|&v| v == 0.0));
+        for i in 0..20 {
+            assert_eq!(
+                bufs.action_masks[i * TANK_ACTION_MASK_DIM + 25],
+                0,
+                "fire action mask must be 0 when no valid target is visible"
+            );
+        }
 
         let mut dummy_actions = [0u8; 20 * TANK_ACTION_DIM];
         for chunk in dummy_actions.as_chunks_mut::<4>().0 {
@@ -170,9 +177,9 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         }
         let mut hash = 0u64;
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0x8547_850f_a7d6_d50b);
+        assert_eq!(hash, 0x7426_ba80_0266_5cdc);
 
-        // 2. RuleBot 4-personality 5 Hz 14,400-tick exact hash parity (0x8907b5eccba41077)
+        // 2. RuleBot 4-personality 5 Hz exact hash parity (0xc7018a0feab38ccb)
         let mut obs2 = bufs.obs_mut();
         assert_eq!(
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs2, &mut info),
@@ -200,7 +207,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
             );
         }
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0x8907_b5ec_cba4_1077);
+        assert_eq!(hash, 0xc701_8a0f_eab3_8ccb);
 
         assert_eq!(tank_env_destroy(handle), TANK_OK);
     }

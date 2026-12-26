@@ -434,7 +434,7 @@ class RolloutBuffer:
         self.global_vec[t] = global_vec
         self.action_masks[t] = action_masks
         self.h_in[t] = h_in
-        self.alive_mask[t] = self_vec[:, :, 11]
+        self.alive_mask[t] = self_vec[:, :, 11] * (1.0 - self_vec[:, :, 12])
 
         self.critic_tokens[t] = critic_tokens
         self.critic_mask[t] = critic_mask
@@ -697,8 +697,9 @@ class MAPPOTrainer:
                 kl_bc_val = 0.0
                 if use_kl_bc and self.bc_actor is not None:
                     with torch.no_grad():
+                        bc_h0 = torch.zeros_like(h0)
                         bm, bs, bt, bf, _ = self.bc_actor.forward_sequence(
-                            s_v, ter, a_t, a_m, e_t, e_m, g_v, h0, dones_t
+                            s_v, ter, a_t, a_m, e_t, e_m, g_v, bc_h0, dones_t
                         )
                         bc_flat = (
                             bm.reshape(t_len * b_agents, -1),

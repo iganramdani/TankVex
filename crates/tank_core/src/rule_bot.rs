@@ -129,7 +129,15 @@ pub fn decide_action(
         let ey = state.enemy_last_y_mm[my_team][eid];
         let to_enemy = atan2_brads((ey - my) as i64, (ex - mx) as i64);
         target_slot = eslot;
-        fire_cmd = if vis { 1 } else { 0 };
+        fire_cmd = if vis
+            && state.reload_ticks[tank_id] == 0
+            && !state.gun_disabled(tank_id)
+            && state.ammo[tank_id] > 0
+        {
+            1
+        } else {
+            0
+        };
 
         match personality {
             RuleBotPersonality::Brawler => {
@@ -138,10 +146,11 @@ pub fn decide_action(
                 speed_level = if dist < 90_000 { 0 } else { 2 };
             }
             RuleBotPersonality::Flanker => {
-                // Orbit laterally (+75 deg or -75 deg) to reach enemy side/rear armor
-                let side_sign: u16 = if (tank_id & 1) == 0 { 13_653 } else { 51_883 };
+                // Orbit laterally (+75 deg or -75 deg) to reach enemy side/rear armor (per-team symmetric)
+                let per_team_even = ((tank_id / 2) & 1) == 0;
+                let side_sign: u16 = if per_team_even { 13_653 } else { 51_883 };
                 desired_world_dir = if dist > 320_000 {
-                    to_enemy.wrapping_add(if (tank_id & 1) == 0 { 8_192 } else { 57_344 })
+                    to_enemy.wrapping_add(if per_team_even { 8_192 } else { 57_344 })
                 } else {
                     to_enemy.wrapping_add(side_sign)
                 };
@@ -186,9 +195,13 @@ pub fn decide_action(
         }
     }
 
-    // Physical anti-stuck detour if stuck > 15 ticks
+    // Physical anti-stuck detour if stuck > 15 ticks (per-team symmetric)
     if state.stuck_ticks[tank_id] > 15 {
-        let turn_off = if (tank_id & 1) == 0 { 16_384 } else { 49_152 };
+        let turn_off = if ((tank_id / 2) & 1) == 0 {
+            16_384
+        } else {
+            49_152
+        };
         desired_world_dir = desired_world_dir.wrapping_add(turn_off);
         speed_level = 2;
     }

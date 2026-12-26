@@ -40,9 +40,14 @@ def evaluate_promotion_gate(
     min_aggregate_wr: float = 0.55,
     min_per_personality_wr: float = 0.40,
     min_vs_prev_champion_wr: float = 0.50,
+    behavior_audit: Optional[Dict[str, Any]] = None,
+    min_fire_rate: float = 0.05,
+    max_draw_rate: float = 0.20,
+    max_stuck_rate: float = 0.10,
 ) -> Dict[str, Any]:
-    """Evaluates M4 promotion gate: aggregate WR, anti-collapse per personality, & vs prev champion."""
+    """Evaluates M4 promotion gate: aggregate WR, anti-collapse, vs prev champion, & 5-gate behavior."""
     agg_wr = float(gauntlet_metrics.get("aggregate_win_rate", 0.0))
+    draw_rate = float(gauntlet_metrics.get("draw_rate", 0.0))
     per_p = gauntlet_metrics.get("per_personality", {})
     worst_p_name = "none"
     worst_p_wr = 1.0
@@ -57,7 +62,21 @@ def evaluate_promotion_gate(
     pass_agg = agg_wr >= min_aggregate_wr
     pass_floor = worst_p_wr >= min_per_personality_wr
     pass_prev = True if prev_champion_wr is None else (prev_champion_wr >= min_vs_prev_champion_wr)
-    promoted = bool(pass_agg and pass_floor and pass_prev)
+
+    if behavior_audit is not None:
+        fire_rate = float(behavior_audit.get("fire_utilization_rate", 0.0))
+        stuck_rate = float(behavior_audit.get("stuck_step_rate", 0.0))
+        pass_fire = fire_rate >= min_fire_rate
+        pass_draw = draw_rate <= max_draw_rate
+        pass_stuck = stuck_rate <= max_stuck_rate
+    else:
+        fire_rate = None
+        stuck_rate = None
+        pass_fire = True
+        pass_draw = True
+        pass_stuck = True
+
+    promoted = bool(pass_agg and pass_floor and pass_prev and pass_fire and pass_draw and pass_stuck)
 
     return {
         "promoted": promoted,
@@ -70,6 +89,12 @@ def evaluate_promotion_gate(
         "pass_anti_collapse": pass_floor,
         "vs_prev_champion_win_rate": prev_champion_wr,
         "pass_vs_prev_champion": pass_prev,
+        "fire_utilization_rate": fire_rate,
+        "draw_rate": draw_rate,
+        "stuck_step_rate": stuck_rate,
+        "pass_fire": pass_fire,
+        "pass_draw": pass_draw,
+        "pass_stuck": pass_stuck,
     }
 
 
