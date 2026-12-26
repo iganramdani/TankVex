@@ -1252,7 +1252,7 @@ def test_batch_a_python_rl_and_eval_fixes() -> None:
     sv = torch.zeros((2, 23), dtype=torch.float32)
     sv[:, 11] = 1.0  # alive
     sv[1, 12] = 1.0  # tank 1 disabled
-    _, amask = actor.encode_obs(
+    _, amask, _ = actor.encode_obs(
         sv,
         torch.zeros((2, 17)),
         torch.zeros((2, 9, 15)),
