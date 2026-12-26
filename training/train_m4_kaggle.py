@@ -1180,31 +1180,45 @@ def train_m4(args: argparse.Namespace) -> None:
                 )
                 if league is not None:
                     added_snap, pool_wr = league.maybe_add_snapshot(trainer.actor)
-                    from training.env_ffi import TankVexEnv
-                    from training.eval_gauntlet import run_mirrored_match
-                    l_env = TankVexEnv()
-                    m_res, v_res = [], []
-                    for si, lseed in enumerate((9101, 9102, 9103, 9104)):
-                        for side in (0, 1):
-                            m_res.append(
-                                run_mirrored_match(
-                                    env=l_env, actor=trainer.actor, device=device,
-                                    seed=lseed, map_id=si % 3, comp_mode=si % 3,
-                                    n_per_team=cfg.n_per_team, opponent_personality=1,
-                                    actor_team=side, opponent_actor=trainer.actor,
-                                    deterministic=True, phase_id=2.0, ff_weight=1.0,
-                                )
-                            )
-                            v_res.append(
-                                run_mirrored_match(
-                                    env=l_env, actor=trainer.actor, device=device,
-                                    seed=lseed, map_id=si % 3, comp_mode=si % 3,
-                                    n_per_team=cfg.n_per_team, opponent_personality=1,
-                                    actor_team=side, opponent_actor=league.snapshots[0],
-                                    deterministic=True, phase_id=2.0, ff_weight=1.0,
-                                )
-                            )
-                    l_env.close()
+                    from training.eval_gauntlet import _run_batched_matches
+                    l_specs = [
+                        {
+                            "seed": lseed,
+                            "map_id": si % 3,
+                            "comp_mode": si % 3,
+                            "actor_team": side,
+                            "opponent_personality": 1,
+                            "p_name": "Neural",
+                        }
+                        for si, lseed in enumerate((9101, 9102, 9103, 9104))
+                        for side in (0, 1)
+                    ]
+                    l_vec = TankVexVecEnv(num_envs=len(l_specs))
+                    try:
+                        m_res = _run_batched_matches(
+                            l_vec,
+                            trainer.actor,
+                            device,
+                            l_specs,
+                            n_per_team=cfg.n_per_team,
+                            opponent_actor=trainer.actor,
+                            deterministic=True,
+                            phase_id=float(args.eval_phase_id),
+                            ff_weight=float(args.eval_ff_weight),
+                        )
+                        v_res = _run_batched_matches(
+                            l_vec,
+                            trainer.actor,
+                            device,
+                            l_specs,
+                            n_per_team=cfg.n_per_team,
+                            opponent_actor=league.snapshots[0],
+                            deterministic=True,
+                            phase_id=float(args.eval_phase_id),
+                            ff_weight=float(args.eval_ff_weight),
+                        )
+                    finally:
+                        l_vec.close()
                     m_draw = sum(1 for r in m_res if r.get("winner") == 2) / len(m_res)
                     m_shots = sum(r.get("actual_shots_fired", 0) for r in m_res)
                     v_wr = sum(1 for r in v_res if r.get("winner") == r.get("actor_team")) / len(v_res)
