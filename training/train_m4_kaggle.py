@@ -17,6 +17,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -916,10 +917,19 @@ def train_m4(args: argparse.Namespace) -> None:
         opp_h_state = torch.zeros(
             (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
         )
+        league_init_actor = trainer.actor
+        if args.league_lite and args.league_init_snapshot is not None:
+            snap_ckpt = torch.load(args.league_init_snapshot, map_location=device, weights_only=False)
+            snap_state = snap_ckpt["actor"] if isinstance(snap_ckpt, dict) and "actor" in snap_ckpt else snap_ckpt
+            league_init_actor = copy.deepcopy(trainer.actor).to(device)
+            league_init_actor.load_state_dict(snap_state)
+            league_init_actor.eval()
+            print(f"[M4_LEAGUE] Permanent snapshot[0] loaded from {args.league_init_snapshot}", flush=True)
+
         league = (
             LeagueLitePool(
                 num_envs=cfg.num_envs,
-                initial_actor=trainer.actor,
+                initial_actor=league_init_actor,
                 device=device,
                 frozen_envs=args.league_frozen_envs,
                 self_envs=args.league_self_envs,
@@ -1289,6 +1299,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--league-self-envs", type=int, default=2)
     p.add_argument("--league-rulebot-envs", type=int, default=2)
     p.add_argument("--league-snapshot-wr-gate", type=float, default=0.60)
+    p.add_argument("--league-init-snapshot", type=str, default=None)
     return p.parse_args()
 
 
