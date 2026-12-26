@@ -37,7 +37,7 @@ def validate_map(path: str) -> None:
     spawns = data["spawns"]
     t0 = [s for s in spawns if s["team"] == 0]
     t1 = [s for s in spawns if s["team"] == 1]
-    assert len(t0) == len(t1) and len(t0) >= 2
+    assert len(t0) == len(t1) and len(t0) >= 10, f"Expected >=10 spawns/team, got {len(t0)} vs {len(t1)}"
     t1_set = {(s["x_mm"], s["y_mm"], s["heading_brads"]) for s in t1}
     for s in t0:
         rx, ry = W - s["x_mm"], H - s["y_mm"]

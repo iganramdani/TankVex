@@ -30,12 +30,12 @@ jobs:
         run: cargo build --release -p tank_ffi
       - name: Run M3 Python FFI parity, fog-isolation & throughput gate
         run: |
-          python3 -c "import numpy" 2>/dev/null || python3 -m pip install --quiet numpy
+          python3 -m pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu -r training/requirements-m4.txt
           python3 training/test_m3_parity.py
-      - name: Run M4 Live-FFI BC + MAPPO Integration Gate
+      - name: Run M4 Live-FFI BC + MAPPO Integration Gate & ONNX Export Parity
         run: |
-          python3 -c "import torch" 2>/dev/null || python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
           python3 training/test_m4_smoke.py --require-live-ffi
+          python3 training/export_onnx.py --iters 10 --out /tmp/ci_tank_actor.onnx
       - name: Run M1.1+M2 throughput benchmark (Pure + RuleBot + ObsBuild)
         run: cargo run --release --bin m1_bench -p tank_core
       - name: Run M2 Class-Balance Stress Matrix & Personality Gauntlet
@@ -56,4 +56,8 @@ jobs:
           python3 -c "import numpy" 2>/dev/null || python3 -m pip install --quiet numpy
           python3 training/test_m3_parity.py
       - name: Run M1.1+M2 throughput & hash check (ARM64)
-        run: cargo run --release --bin m1_bench -p tank_core
+        run: |
+          OUT=$(cargo run --release --bin m1_bench -p tank_core)
+          echo "$OUT"
+          echo "$OUT" | grep -q "hash=0x3e40faec2b48c156"
+          echo "$OUT" | grep -q "hash=0x9730468946bef43d"

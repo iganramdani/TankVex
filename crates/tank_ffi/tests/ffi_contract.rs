@@ -177,9 +177,47 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         }
         let mut hash = 0u64;
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0x7426_ba80_0266_5cdc);
+        assert_eq!(hash, 0x3e40_faec_2b48_c156);
 
-        // 2. RuleBot 4-personality 5 Hz exact hash parity (0xc7018a0feab38ccb)
+        // Batch B: FFI atomic pre-validation negative-path test (bad out_obs must NOT mutate state)
+        let mut bad_obs = bufs.obs_mut();
+        bad_obs.obs_self = std::ptr::null_mut();
+        let mut rew_w = bufs.rewards_mut();
+        assert_eq!(
+            tank_env_step(
+                handle,
+                dummy_actions.as_ptr(),
+                dummy_actions.len(),
+                6,
+                &mut bad_obs,
+                &mut rew_w,
+                &mut info
+            ),
+            TANK_ERR_NULL_PTR
+        );
+        let mut hash_after_null = 0u64;
+        assert_eq!(tank_env_state_hash(handle, &mut hash_after_null), TANK_OK);
+        assert_eq!(hash_after_null, hash);
+
+        let mut short_obs = bufs.obs_mut();
+        short_obs.obs_self_len = 1;
+        assert_eq!(
+            tank_env_step(
+                handle,
+                dummy_actions.as_ptr(),
+                dummy_actions.len(),
+                6,
+                &mut short_obs,
+                &mut rew_w,
+                &mut info
+            ),
+            TANK_ERR_BUFFER_TOO_SMALL
+        );
+        let mut hash_after_short = 0u64;
+        assert_eq!(tank_env_state_hash(handle, &mut hash_after_short), TANK_OK);
+        assert_eq!(hash_after_short, hash);
+
+        // 2. RuleBot 4-personality 5 Hz exact hash parity (0x9730468946bef43d)
         let mut obs2 = bufs.obs_mut();
         assert_eq!(
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs2, &mut info),
@@ -207,7 +245,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
             );
         }
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0xc701_8a0f_eab3_8ccb);
+        assert_eq!(hash, 0x9730_4689_46be_f43d);
 
         assert_eq!(tank_env_destroy(handle), TANK_OK);
     }

@@ -23,6 +23,62 @@
       "heading_brads": 16384
     },
     {
+      "team": 0,
+      "slot": 2,
+      "x_mm": 475000,
+      "y_mm": 100000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 3,
+      "x_mm": 525000,
+      "y_mm": 100000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 4,
+      "x_mm": 500000,
+      "y_mm": 100000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 5,
+      "x_mm": 450000,
+      "y_mm": 80000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 6,
+      "x_mm": 550000,
+      "y_mm": 80000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 7,
+      "x_mm": 475000,
+      "y_mm": 80000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 8,
+      "x_mm": 525000,
+      "y_mm": 80000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 9,
+      "x_mm": 500000,
+      "y_mm": 80000,
+      "heading_brads": 16384
+    },
+    {
       "team": 1,
       "slot": 0,
       "x_mm": 550000,
@@ -34,6 +90,62 @@
       "slot": 1,
       "x_mm": 450000,
       "y_mm": 900000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 2,
+      "x_mm": 525000,
+      "y_mm": 900000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 3,
+      "x_mm": 475000,
+      "y_mm": 900000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 4,
+      "x_mm": 500000,
+      "y_mm": 900000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 5,
+      "x_mm": 550000,
+      "y_mm": 920000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 6,
+      "x_mm": 450000,
+      "y_mm": 920000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 7,
+      "x_mm": 525000,
+      "y_mm": 920000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 8,
+      "x_mm": 475000,
+      "y_mm": 920000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 9,
+      "x_mm": 500000,
+      "y_mm": 920000,
       "heading_brads": 49152
     }
   ],
@@ -178,5 +290,5 @@
       "kind": "heavy_ridge_crest"
     }
   ],
-  "content_hash": "9fe488631cdcc6656ba98afe0fb8fc3cc324777317230c343a937be315bb32d2"
+  "content_hash": "990dea84a0da995f5651dad3aeecccd02edb93a639024046902f9212d4080453"
 }

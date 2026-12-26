@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 EXPECTED_ABI_VERSION = 1
-EXPECTED_OBS_SCHEMA_VERSION = 12
+EXPECTED_OBS_SCHEMA_VERSION = 13
 
 TANK_OK = 0
 TANK_ERR_NULL_PTR = -1

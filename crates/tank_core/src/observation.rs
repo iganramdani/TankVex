@@ -66,6 +66,7 @@ pub fn build_observation(
     }
 
     let my_team = (state.team[tank_id] & 1) as usize;
+    let rot180 = my_team == 1;
     let spec = spec_for(state.class[tank_id]);
     let mx = state.x_mm[tank_id];
     let my = state.y_mm[tank_id];
@@ -77,13 +78,34 @@ pub fn build_observation(
     let t_cos = lut_cos_q15(turret) as f32 / 32_768.0;
     let t_sin = lut_sin_q15(turret) as f32 / 32_768.0;
 
-    // Self vector (24 floats)
-    out.self_vec[0] = mx as f32 / MAP_WIDTH_MM as f32;
-    out.self_vec[1] = my as f32 / MAP_HEIGHT_MM as f32;
-    out.self_vec[2] = h_cos;
-    out.self_vec[3] = h_sin;
-    out.self_vec[4] = t_cos;
-    out.self_vec[5] = t_sin;
+    // Obs v1.3 Team-1 rot180 canonicalization (Team 0 and Team 1 see identical geometry)
+    let (obs_x, obs_y, obs_h_cos, obs_h_sin, obs_t_cos, obs_t_sin) = if rot180 {
+        (
+            (MAP_WIDTH_MM - mx) as f32 / MAP_WIDTH_MM as f32,
+            (MAP_HEIGHT_MM - my) as f32 / MAP_HEIGHT_MM as f32,
+            -h_cos,
+            -h_sin,
+            -t_cos,
+            -t_sin,
+        )
+    } else {
+        (
+            mx as f32 / MAP_WIDTH_MM as f32,
+            my as f32 / MAP_HEIGHT_MM as f32,
+            h_cos,
+            h_sin,
+            t_cos,
+            t_sin,
+        )
+    };
+
+    // Self vector (24 floats, Obs v1.3)
+    out.self_vec[0] = obs_x;
+    out.self_vec[1] = obs_y;
+    out.self_vec[2] = obs_h_cos;
+    out.self_vec[3] = obs_h_sin;
+    out.self_vec[4] = obs_t_cos;
+    out.self_vec[5] = obs_t_sin;
     out.self_vec[6] = t_rel;
     out.self_vec[7] = state.speed_mm_s[tank_id] as f32 / spec.max_speed_mm_s.max(1) as f32;
     out.self_vec[8] = state.hp[tank_id] as f32 / spec.hp_max.max(1) as f32;
@@ -108,38 +130,50 @@ pub fn build_observation(
     } else {
         0.0
     };
-    let ticks_since_shot = state.tick.saturating_sub(state.last_fired_tick[tank_id]);
-    out.self_vec[18] = (ticks_since_shot as f32 / 300.0).min(1.0);
+    out.self_vec[18] = if state.last_fired_tick[tank_id] == 0 {
+        1.0
+    } else {
+        let ticks_since_shot = state.tick.saturating_sub(state.last_fired_tick[tank_id]);
+        (ticks_since_shot as f32 / 300.0).min(1.0)
+    };
     let cls_idx = state.class[tank_id] as usize;
     if cls_idx < 4 {
         out.self_vec[19 + cls_idx] = 1.0;
     }
-    out.self_vec[23] = my_team as f32;
+    // Canonical team bit is 0.0 after rot180 normalization (no team-id leak)
+    out.self_vec[23] = 0.0;
 
-    // Terrain probes (16 floats: 8 egocentric dirs x 2 distances: 25m and 75m)
-    let probe_dists = [25_000i64, 75_000i64];
+    // Obs v1.3 Continuous Terrain Probes (16 floats: 8 egocentric dirs x [clear_dist_0_100m, near_wall_0_25m])
+    const MAX_PROBE_MM: i64 = 100_000;
+    const PROBE_STEP_MM: i64 = 5_000;
+    const NEAR_WALL_MM: i64 = 25_000;
     for dir in 0..8usize {
         let ang = hull.wrapping_add((dir as u16) * 8_192);
         let c = lut_cos_q15(ang) as i64;
         let s = lut_sin_q15(ang) as i64;
-        for (ri, &dist) in probe_dists.iter().enumerate() {
+        let mut clear_mm: i64 = MAX_PROBE_MM;
+        let mut dist: i64 = PROBE_STEP_MM;
+        while dist <= MAX_PROBE_MM {
             let px = mx as i64 + (dist * c) / 32_768;
             let py = my as i64 + (dist * s) / 32_768;
-            let blocked = if !(0..MAP_WIDTH_MM as i64).contains(&px)
+            let hit = if !(0..MAP_WIDTH_MM as i64).contains(&px)
                 || !(0..MAP_HEIGHT_MM as i64).contains(&py)
             {
-                1.0
+                true
             } else {
                 let gx = ((px as i32) / CELL_SIZE_MM).clamp(0, (GRID_W - 1) as i32) as usize;
                 let gy = ((py as i32) / CELL_SIZE_MM).clamp(0, (GRID_H - 1) as i32) as usize;
-                if map.is_blocked_cell(gx, gy) {
-                    1.0
-                } else {
-                    0.0
-                }
+                map.is_blocked_cell(gx, gy)
             };
-            out.terrain_probes[dir * 2 + ri] = blocked;
+            if hit {
+                clear_mm = dist - PROBE_STEP_MM;
+                break;
+            }
+            dist += PROBE_STEP_MM;
         }
+        out.terrain_probes[dir * 2] = clear_mm as f32 / MAX_PROBE_MM as f32;
+        out.terrain_probes[dir * 2 + 1] =
+            1.0 - (clear_mm.min(NEAR_WALL_MM) as f32 / NEAR_WALL_MM as f32);
     }
 
     // Stable ally_id slots (0..9) & stable enemy_id slots (0..10)
@@ -151,6 +185,7 @@ pub fn build_observation(
     let mut known_elim_enemies = 0u32;
     let mut team_hp_cur = 0i64;
     let mut team_hp_max = 0i64;
+    let rot_sign = if rot180 { -1.0f32 } else { 1.0f32 };
 
     for i in 0..state.active_tanks {
         let ispec = spec_for(state.class[i]);
@@ -174,8 +209,8 @@ pub fn build_observation(
             tok[0] = rel_x;
             tok[1] = rel_y;
             tok[2] = dist;
-            tok[3] = lut_cos_q15(state.hull_brads[i]) as f32 / 32_768.0;
-            tok[4] = lut_sin_q15(state.hull_brads[i]) as f32 / 32_768.0;
+            tok[3] = rot_sign * (lut_cos_q15(state.hull_brads[i]) as f32 / 32_768.0);
+            tok[4] = rot_sign * (lut_sin_q15(state.hull_brads[i]) as f32 / 32_768.0);
             tok[5] = state.hp[i] as f32 / ispec.hp_max.max(1) as f32;
             tok[6] = state.ammo[i] as f32 / ispec.ammo_max.max(1) as f32;
             tok[7] = state.reload_ticks[i] as f32 / ispec.reload_ticks.max(1) as f32;
@@ -221,12 +256,12 @@ pub fn build_observation(
                     0.0
                 };
                 tok[6] = if visible {
-                    lut_cos_q15(state.hull_brads[i]) as f32 / 32_768.0
+                    rot_sign * (lut_cos_q15(state.hull_brads[i]) as f32 / 32_768.0)
                 } else {
                     0.0
                 };
                 tok[7] = if visible {
-                    lut_sin_q15(state.hull_brads[i]) as f32 / 32_768.0
+                    rot_sign * (lut_sin_q15(state.hull_brads[i]) as f32 / 32_768.0)
                 } else {
                     0.0
                 };

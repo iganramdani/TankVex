@@ -580,3 +580,83 @@ fn test_batch_a_hash_completeness_and_rulebot_fire_legality() {
         "RuleBot must not emit fire_cmd=1 while reloading"
     );
 }
+
+#[test]
+fn test_batch_b_obs_v1_3_continuous_probes_rot180_and_timing() {
+    use tank_core::observation::{build_observation, TankObservation};
+    let map = MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json"))
+        .expect("valid map");
+    let mut state = WorldState::new(77);
+    let t0 = state.spawn_tank(0, TankClass::Medium, 150_000, 100_000, 16_384);
+    let t1 = state.spawn_tank(1, TankClass::Medium, 850_000, 900_000, 49_152);
+    let mut ob0 = TankObservation::default();
+    let mut ob1 = TankObservation::default();
+    build_observation(&state, &map, t0, 2.0, 1.0, &mut ob0);
+    build_observation(&state, &map, t1, 2.0, 1.0, &mut ob1);
+
+    // Team-1 rot180 normalization: mirrored spawns produce identical canonical pose & team bit 0.0
+    for k in 0..6 {
+        assert!(
+            (ob0.self_vec[k] - ob1.self_vec[k]).abs() < 1e-4,
+            "rot180 mismatch at self_vec[{k}]: {} vs {}",
+            ob0.self_vec[k],
+            ob1.self_vec[k]
+        );
+    }
+    assert_eq!(ob0.self_vec[23], 0.0);
+    assert_eq!(ob1.self_vec[23], 0.0);
+    // Timing cleanup: before first shot, ticks_since_shot is saturated at 1.0
+    assert_eq!(ob0.self_vec[18], 1.0);
+    // Continuous terrain probes in [0.0, 1.0]
+    for &p in &ob0.terrain_probes {
+        assert!((0.0..=1.0).contains(&p), "probe out of [0,1]: {p}");
+    }
+}
+
+#[test]
+fn test_batch_b_atan2_precision_obb_t0_and_event_priority() {
+    use tank_core::event::{EventKind, EventRing, SimEvent, EVENT_RING_CAP};
+    use tank_core::fixed::{angle_diff_brads, atan2_brads};
+    use tank_core::projectile::swept_segment_vs_obb;
+
+    // 1. atan2_brads max error <= 8 brads (< 0.05 deg) across 360 degrees
+    for deg in 0..360 {
+        let rad = (deg as f64).to_radians();
+        let dx = (rad.cos() * 100_000.0).round() as i64;
+        let dy = (rad.sin() * 100_000.0).round() as i64;
+        let got = atan2_brads(dy, dx);
+        let expected = ((deg as f64) * 65_536.0 / 360.0).round() as u16;
+        let err = angle_diff_brads(got, expected).abs();
+        assert!(err <= 8, "atan2_brads error {err} brads at {deg} deg");
+    }
+
+    // 2. swept_segment_vs_obb t_min == 0 (origin inside OBB near side wall -> HitSector::Side)
+    let hit = swept_segment_vs_obb(0, 1_500, 0, -1_500, 0, 0, 0, 3_500, 1_600).expect("hit");
+    assert_eq!(hit.t_q15, 0);
+    assert_eq!(hit.sector, HitSector::Side);
+
+    // 3. EventRing priority eviction: FriendlyFire evicts FirstContact when full
+    let mut ring = EventRing::default();
+    for i in 0..EVENT_RING_CAP {
+        ring.push(SimEvent {
+            kind: EventKind::FirstContact,
+            tick: i as u32,
+            actor_id: 0,
+            target_id: 1,
+            value: 0,
+        });
+    }
+    ring.push(SimEvent {
+        kind: EventKind::FriendlyFire,
+        tick: 999,
+        actor_id: 0,
+        target_id: 2,
+        value: 50,
+    });
+    assert!(
+        ring.as_slice()
+            .iter()
+            .any(|e| e.kind == EventKind::FriendlyFire),
+        "High-priority FriendlyFire must evict lower-priority FirstContact"
+    );
+}

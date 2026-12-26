@@ -39,17 +39,13 @@ fn detect_ram_gb() -> u64 {
     0
 }
 
-fn spawn_10v10(seed: u64) -> WorldState {
+fn spawn_10v10(seed: u64, map: &MapGrid) -> WorldState {
     let mut state = WorldState::new(seed);
-    for i in 0..10 {
-        let cls = match i % 3 {
-            0 => TankClass::Light,
-            1 => TankClass::Medium,
-            _ => TankClass::Heavy,
-        };
-        state.spawn_tank(0, cls, 150_000 + i * 70_000, 100_000, 16_384);
-        state.spawn_tank(1, cls, 850_000 - i * 70_000, 900_000, 49_152);
-    }
+    map.spawn_teams(&mut state, 10, |i| match i % 3 {
+        0 => TankClass::Light,
+        1 => TankClass::Medium,
+        _ => TankClass::Heavy,
+    });
     state
 }
 
@@ -69,7 +65,7 @@ fn main() {
     println!("date_wib,git_commit,blueprint_version,cpu_model,cores,ram_gb,os,rustc_version,build_profile,lto,target_arch,map_id,team_size,policy_type,los_mode,obs_included,ticks,seconds,ticks_per_sec,obs_build_us,ffi_overhead_us,inference_batch20_ms,notes");
 
     // 1. Pure Rust kernel benchmark (dummy_action, obs_included=false)
-    let mut s1 = spawn_10v10(42);
+    let mut s1 = spawn_10v10(42, &map);
     let dummy_actions = [TankAction {
         move_dir: 0,
         speed_level: 2,
@@ -99,7 +95,7 @@ fn main() {
     );
 
     // 2. Full M2 throughput benchmark (4-personality rule_bot + Zero-GC obs_build at 5 Hz)
-    let mut s2 = spawn_10v10(42);
+    let mut s2 = spawn_10v10(42, &map);
     let mut actions = [TankAction::default(); 20];
     let mut obs_buf: [TankObservation; 20] = std::array::from_fn(|_| TankObservation::default());
     let mut obs_ns_total = 0u128;

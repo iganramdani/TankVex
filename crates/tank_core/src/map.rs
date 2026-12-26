@@ -234,4 +234,26 @@ impl MapGrid {
         }
         None
     }
+
+    /// Shared deterministic spawn helper reading `self.spawns` (sorted by slot) for both teams.
+    pub fn spawn_teams<F>(
+        &self,
+        state: &mut crate::state::WorldState,
+        n_per_team: usize,
+        mut class_for: F,
+    ) where
+        F: FnMut(usize) -> crate::class_table::TankClass,
+    {
+        let mut t0: Vec<&SpawnSpec> = self.spawns.iter().filter(|s| s.team == 0).collect();
+        let mut t1: Vec<&SpawnSpec> = self.spawns.iter().filter(|s| s.team == 1).collect();
+        t0.sort_by_key(|s| s.slot);
+        t1.sort_by_key(|s| s.slot);
+        for i in 0..n_per_team {
+            let cls = class_for(i);
+            let s0 = t0[i % t0.len()];
+            let s1 = t1[i % t1.len()];
+            state.spawn_tank(0, cls, s0.x_mm, s0.y_mm, s0.heading_brads);
+            state.spawn_tank(1, cls, s1.x_mm, s1.y_mm, s1.heading_brads);
+        }
+    }
 }

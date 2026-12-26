@@ -791,7 +791,7 @@ def test_v3_2_bc_personalities_and_eval_controls() -> None:
     assert "--load-bc-ckpt" in cmd_map["diag_ctrl_phase1_ff05"]
 
     from training.env_ffi import EXPECTED_OBS_SCHEMA_VERSION
-    assert EXPECTED_OBS_SCHEMA_VERSION == 12, f"Expected v1.2 (12), got {EXPECTED_OBS_SCHEMA_VERSION}"
+    assert EXPECTED_OBS_SCHEMA_VERSION == 13, f"Expected v1.3 (13), got {EXPECTED_OBS_SCHEMA_VERSION}"
     remote_code = build_remote_script(ns)
     ast.parse(remote_code)
     assert '"active_stuck": ba.get("active_stuck_step_rate")' in remote_code

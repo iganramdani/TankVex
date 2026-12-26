@@ -314,11 +314,15 @@ pub fn atan2_brads(dy: i64, dx: i64) -> u16 {
     } else {
         (ax, ay, true)
     };
-    // Q15 ratio r in [0, 32768], polynomial approximation of atan(r) in Brads (0..8192 = 0..45 deg):
-    // atan(r) ~= r * (10430 - 2238 * r^2) / 32768  (with second-order correction <= 0.08 deg)
+    // Q15 ratio r in [0, 32768], 4-term odd polynomial approximation of atan(r) in Brads:
+    // max error <= 6.3 brads (0.035 deg) across the entire [0, 32768] domain.
     let r_q15 = (num * 32_768) / den.max(1);
     let r2_q15 = (r_q15 * r_q15) >> 15;
-    let base = (r_q15 * (10_430 - ((2_238 * r2_q15) >> 15))) >> 15;
+    let r4_q15 = (r2_q15 * r2_q15) >> 15;
+    let r6_q15 = (r4_q15 * r2_q15) >> 15;
+    let poly =
+        10_423 - ((3_362 * r2_q15) >> 15) + ((1_554 * r4_q15) >> 15) - ((426 * r6_q15) >> 15);
+    let base = (r_q15 * poly) >> 15;
     let octant_brad = if swapped { 16_384 - base } else { base };
     let ang = match (dx >= 0, dy >= 0) {
         (true, true) => octant_brad,

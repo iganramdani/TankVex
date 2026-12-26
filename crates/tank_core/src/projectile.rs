@@ -183,6 +183,9 @@ pub fn swept_segment_vs_obb(
 
     let hit_x = l0x + (dx * t_min) / 32_768;
     let hit_y = l0y + (dy * t_min) / 32_768;
+    if t_min == 0 {
+        hit_axis_x = (l0x.abs() * half_wid_mm) >= (l0y.abs() * half_len_mm);
+    }
     let (sector, plate_normal_offset_brads) = if hit_axis_x {
         if hit_x >= 0 {
             (HitSector::Front, 0u16)

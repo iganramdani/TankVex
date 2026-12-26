@@ -553,7 +553,13 @@ print("TANKVEX_M4_KAGGLE_DONE", flush=True)
 '''
 
 
-def push_kernel(auth: Tuple[str, str], title: str, slug: str, script_code: str) -> Dict[str, Any]:
+def push_kernel(
+    auth: Tuple[str, str],
+    title: str,
+    slug: str,
+    script_code: str,
+    machine_shape: str = "Gpu",
+) -> Dict[str, Any]:
     payload = {
         "newTitle": title,
         "slug": slug,
@@ -564,7 +570,7 @@ def push_kernel(auth: Tuple[str, str], title: str, slug: str, script_code: str) 
         "enableGpu": True,
         "enableTpu": False,
         "enableInternet": True,
-        "machineShape": "Gpu",
+        "machineShape": machine_shape,
         "datasetDataSources": [],
         "competitionDataSources": [],
         "kernelDataSources": [],
@@ -616,6 +622,7 @@ def main() -> None:
     p.add_argument("--eval-seeds", type=int, default=8)
     p.add_argument("--no-fail-fast-gates", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--machine-shape", type=str, default="Gpu")
     args = p.parse_args()
 
     title_map = {
@@ -640,7 +647,7 @@ def main() -> None:
 
     auth = load_kaggle_auth()
     full_slug = f"{auth[0]}/{kernel_slug}"
-    res = push_kernel(auth, title, full_slug, script_code)
+    res = push_kernel(auth, title, full_slug, script_code, machine_shape=args.machine_shape)
     print(f"PUSHED {full_slug} v={res.get('versionNumber')} ref={res.get('ref')}", flush=True)
 
     time.sleep(5)

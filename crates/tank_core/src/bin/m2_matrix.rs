@@ -28,11 +28,16 @@ fn run_2v2_match(
     p1: RuleBotPersonality,
 ) -> MatchOutcome {
     let mut state = WorldState::new(seed);
-    let jitter = ((seed % 7) as i32 - 3) * 15_000;
-    state.spawn_tank(0, team0_classes[0], 220_000 + jitter, 140_000, 16_384);
-    state.spawn_tank(0, team0_classes[1], 320_000 + jitter, 140_000, 16_384);
-    state.spawn_tank(1, team1_classes[0], 780_000 - jitter, 860_000, 49_152);
-    state.spawn_tank(1, team1_classes[1], 680_000 - jitter, 860_000, 49_152);
+    let mut t0_spawns: Vec<_> = map.spawns.iter().filter(|s| s.team == 0).collect();
+    let mut t1_spawns: Vec<_> = map.spawns.iter().filter(|s| s.team == 1).collect();
+    t0_spawns.sort_by_key(|s| s.slot);
+    t1_spawns.sort_by_key(|s| s.slot);
+    for i in 0..2 {
+        let s0 = t0_spawns[i % t0_spawns.len()];
+        let s1 = t1_spawns[i % t1_spawns.len()];
+        state.spawn_tank(0, team0_classes[i], s0.x_mm, s0.y_mm, s0.heading_brads);
+        state.spawn_tank(1, team1_classes[i], s1.x_mm, s1.y_mm, s1.heading_brads);
+    }
 
     let mut actions = [TankAction::default(); 4];
     let mut flank_hits = 0u32;

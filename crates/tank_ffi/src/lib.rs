@@ -22,7 +22,7 @@ use tank_core::rule_bot::{decide_action, RuleBotPersonality};
 use tank_core::state::{WorldState, MAX_TANKS};
 
 pub const TANK_FFI_ABI_VERSION: u32 = 1;
-pub const TANK_OBS_SCHEMA_VERSION: u32 = 12;
+pub const TANK_OBS_SCHEMA_VERSION: u32 = 13;
 pub const TANK_DECISION_INTERVAL_TICKS: u32 = 6;
 pub const TANK_MAX_MATCH_TICKS: u32 = 14_400;
 pub const TANK_CRITIC_TOKEN_DIM: usize = 20;
@@ -215,7 +215,7 @@ fn evaluate_match_status(state: &WorldState) -> (u8, u8, u8, u8) {
     (0, 2, t0, t1)
 }
 
-unsafe fn export_obs_and_masks(env: &mut TankEnvHandle, out: &mut TankObsBuffers) -> i32 {
+fn validate_obs_buffers(out: &TankObsBuffers) -> i32 {
     if out.obs_self.is_null()
         || out.obs_terrain.is_null()
         || out.obs_ally.is_null()
@@ -255,6 +255,23 @@ unsafe fn export_obs_and_masks(env: &mut TankEnvHandle, out: &mut TankObsBuffers
     {
         return TANK_ERR_BUFFER_TOO_SMALL;
     }
+    TANK_OK
+}
+
+unsafe fn export_obs_and_masks(env: &mut TankEnvHandle, out: &mut TankObsBuffers) -> i32 {
+    let rc = validate_obs_buffers(out);
+    if rc != TANK_OK {
+        return rc;
+    }
+    let req_self = MAX_TANKS * SELF_DIM;
+    let req_terrain = MAX_TANKS * TERRAIN_DIM;
+    let req_ally = MAX_TANKS * MAX_ALLY_SLOTS * ALLY_TOKEN_DIM;
+    let req_ally_mask = MAX_TANKS * MAX_ALLY_SLOTS;
+    let req_enemy = MAX_TANKS * MAX_ENEMY_SLOTS * ENEMY_TOKEN_DIM;
+    let req_enemy_mask = MAX_TANKS * MAX_ENEMY_SLOTS;
+    let req_global = MAX_TANKS * GLOBAL_DIM;
+    let req_critic = MAX_TANKS * TANK_CRITIC_TOKEN_DIM;
+    let req_action_masks = MAX_TANKS * TANK_ACTION_MASK_DIM;
 
     let s_self = slice::from_raw_parts_mut(out.obs_self, req_self);
     let s_terrain = slice::from_raw_parts_mut(out.obs_terrain, req_terrain);
@@ -528,6 +545,10 @@ pub unsafe extern "C" fn tank_env_reset(
         if map_id > 2 || n_per_team == 0 || (n_per_team as usize) > (MAX_TANKS / 2) {
             return TANK_ERR_INVALID_ARG;
         }
+        let pre_rc = validate_obs_buffers(&*out_obs);
+        if pre_rc != TANK_OK {
+            return pre_rc;
+        }
         let env = &mut *handle;
         env.active_map_idx = map_id as usize;
         env.phase_id = phase_id;
@@ -536,12 +557,9 @@ pub unsafe extern "C" fn tank_env_reset(
         env.win_awarded = false;
 
         let mut state = WorldState::new(seed);
-        for i in 0..(n_per_team as usize) {
-            let cls = select_class(comp_mode, i);
-            let offset = (i as i32) * 70_000;
-            state.spawn_tank(0, cls, 150_000 + offset, 100_000, 16_384);
-            state.spawn_tank(1, cls, 850_000 - offset, 900_000, 49_152);
-        }
+        env.maps[env.active_map_idx].spawn_teams(&mut state, n_per_team as usize, |i| {
+            select_class(comp_mode, i)
+        });
         env.team_init_hp = [team_hp_sum(&state, 0).max(1), team_hp_sum(&state, 1).max(1)];
         env.state = state;
 
@@ -590,6 +608,10 @@ pub unsafe extern "C" fn tank_env_step(
         }
         if ticks_per_step == 0 || ticks_per_step > 60 {
             return TANK_ERR_INVALID_ARG;
+        }
+        let pre_rc = validate_obs_buffers(&*out_obs);
+        if pre_rc != TANK_OK {
+            return pre_rc;
         }
         let env = &mut *handle;
         let active = env.state.active_tanks.min(MAX_TANKS);

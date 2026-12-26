@@ -70,16 +70,18 @@ impl EventRing {
             self.len += 1;
             return;
         }
-        // Priority drop: evict cosmetic event first; never drop combat events if cosmetic exists.
-        if ev.kind != EventKind::DustCosmetic {
-            if let Some(pos) = self.events[..self.len]
-                .iter()
-                .position(|e| e.kind == EventKind::DustCosmetic)
-            {
-                self.events[pos] = ev;
-                self.overflow_count += 1;
-                return;
+        // Priority eviction: evict the lowest-priority event if strictly lower than incoming.
+        let mut lowest_pos: Option<usize> = None;
+        let mut lowest_rank = ev.kind as u8;
+        for (idx, existing) in self.events[..self.len].iter().enumerate() {
+            let rank = existing.kind as u8;
+            if rank < lowest_rank {
+                lowest_rank = rank;
+                lowest_pos = Some(idx);
             }
+        }
+        if let Some(pos) = lowest_pos {
+            self.events[pos] = ev;
         }
         self.overflow_count += 1;
     }
