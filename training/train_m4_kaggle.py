@@ -1170,6 +1170,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 )
                 if league is not None:
                     added_snap, pool_wr = league.maybe_add_snapshot(trainer.actor)
+                    from training.env_ffi import TankVexEnv
                     from training.eval_gauntlet import run_mirrored_match
                     l_env = TankVexEnv()
                     m_res, v_res = [], []
