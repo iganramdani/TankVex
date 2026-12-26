@@ -1321,6 +1321,96 @@ def test_batch_a_python_rl_and_eval_fixes() -> None:
     assert "actor" in arg_names and "checkpoint_path" in arg_names, f"Missing args: {arg_names}"
 
 
+def test_patch_minimal_1_pointer_counts_and_strict_kl() -> None:
+    """Catching tests for Patch Minimal #1: pointer target_slot equivariance, normalized counts, strict masked KL-BC."""
+    from training.mappo import strict_masked_kl_divergence
+
+    torch.manual_seed(1234)
+    actor = TankActorNet(entity_dim=48, hidden_dim=128)
+    actor.eval()
+    critic = TankCentralCriticNet(entity_dim=64, hidden_dim=128)
+    critic.eval()
+
+    # 1) Permutation equivariance of pointer target_slot head (swapping enemy slot 0 <-> 4)
+    b = 2
+    sv = torch.randn(b, SELF_DIM)
+    sv[:, 11] = 1.0
+    sv[:, 12] = 0.0
+    ter = torch.randn(b, TERRAIN_DIM)
+    at = torch.randn(b, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM)
+    am = torch.zeros(b, MAX_ALLY_SLOTS)
+    am[:, :3] = 1.0
+    et = torch.randn(b, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)
+    em = torch.zeros(b, MAX_ENEMY_SLOTS)
+    em[:, 0] = 1.0
+    em[:, 4] = 1.0
+    gv = torch.randn(b, GLOBAL_DIM)
+    h0 = torch.randn(b, 128)
+
+    m1, s1, t1, f1, _ = actor(sv, ter, at, am, et, em, gv, h0)
+    et_swap = et.clone()
+    et_swap[:, 0], et_swap[:, 4] = et[:, 4].clone(), et[:, 0].clone()
+    em_swap = em.clone()
+    em_swap[:, 0], em_swap[:, 4] = em[:, 4].clone(), em[:, 0].clone()
+    m2, s2, t2, f2, _ = actor(sv, ter, at, am, et_swap, em_swap, gv, h0)
+
+    assert torch.allclose(m1, m2, atol=1e-5), "move_logits must be enemy-slot permutation invariant"
+    assert torch.allclose(s1, s2, atol=1e-5), "speed_logits must be enemy-slot permutation invariant"
+    assert torch.allclose(f1, f2, atol=1e-5), "fire_logits must be enemy-slot permutation invariant"
+    assert torch.allclose(t1[:, 10:], t2[:, 10:], atol=1e-5), "special target slots 10..11 must be invariant"
+    assert torch.allclose(t1[:, 0], t2[:, 4], atol=1e-5) and torch.allclose(t1[:, 4], t2[:, 0], atol=1e-5), (
+        "pointer target_logits[0..9] must be permutation-equivariant"
+    )
+
+    # 2) Normalized count sensitivity (1 identical enemy vs 5 identical enemies: same mean & max, different count)
+    one_tok = torch.randn(1, 1, ENEMY_TOKEN_DIM)
+    et_1 = torch.zeros(1, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)
+    et_1[:, 0:1] = one_tok
+    em_1 = torch.zeros(1, MAX_ENEMY_SLOTS)
+    em_1[:, 0] = 1.0
+    et_5 = torch.zeros(1, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)
+    et_5[:, 0:5] = one_tok
+    em_5 = torch.zeros(1, MAX_ENEMY_SLOTS)
+    em_5[:, 0:5] = 1.0
+    m_c1, _, _, _, _ = actor(sv[:1], ter[:1], at[:1], am[:1], et_1, em_1, gv[:1], h0[:1])
+    m_c5, _, _, _, _ = actor(sv[:1], ter[:1], at[:1], am[:1], et_5, em_5, gv[:1], h0[:1])
+    assert not torch.allclose(m_c1, m_c5, atol=1e-5), "actor must distinguish 1 vs 5 identical enemies via count"
+
+    one_ctok = torch.randn(1, 1, CRITIC_TOKEN_DIM)
+    ct_2 = torch.zeros(1, 20, CRITIC_TOKEN_DIM)
+    ct_2[:, 0:2] = one_ctok
+    cm_2 = torch.zeros(1, 20)
+    cm_2[:, 0:2] = 1.0
+    ct_10 = torch.zeros(1, 20, CRITIC_TOKEN_DIM)
+    ct_10[:, 0:10] = one_ctok
+    cm_10 = torch.zeros(1, 20)
+    cm_10[:, 0:10] = 1.0
+    v_2 = critic(ct_2, cm_2, gv[:1])
+    v_10 = critic(ct_10, cm_10, gv[:1])
+    assert not torch.allclose(v_2, v_10, atol=1e-5), "critic must distinguish 2 vs 10 identical tanks via count"
+
+    # 3) Strict masked KL-BC: mutating illegal-slot logits by +-1e6 must have ZERO effect on KL or grad
+    cur = tuple(torch.randn(4, d, requires_grad=True) for d in HEAD_DIMS)
+    ref = tuple(torch.randn(4, d) for d in HEAD_DIMS)
+    mask = torch.ones(4, ACTION_MASK_DIM)
+    # Mark enemy slots 2..9 (offsets 14..21 in action_masks) as illegal
+    mask[:, 14:22] = 0.0
+    kl_base = strict_masked_kl_divergence(cur, ref, mask)
+    ref_mut = list(ref)
+    ref_mut[2] = ref[2].clone()
+    ref_mut[2][:, 2:10] += 1e6
+    cur_mut = list(cur)
+    cur_mut[2] = cur[2].detach().clone()
+    cur_mut[2][:, 2:10] -= 1e6
+    cur_mut[2].requires_grad_(True)
+    kl_mut = strict_masked_kl_divergence(tuple(cur_mut), tuple(ref_mut), mask)
+    assert torch.allclose(kl_base, kl_mut, atol=1e-6), f"illegal slots leaked into KL: {kl_base} vs {kl_mut}"
+    kl_mut.sum().backward()
+    assert cur_mut[2].grad is not None and torch.all(cur_mut[2].grad[:, 2:10] == 0.0), (
+        "illegal target slots must have exact zero gradient in strict_masked_kl_divergence"
+    )
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1346,6 +1436,7 @@ def main() -> None:
     test_v3_7_dual_slot5_cap30_ablation()
     test_v3_8_dual_slot6_shock_isolation()
     test_batch_a_python_rl_and_eval_fixes()
+    test_patch_minimal_1_pointer_counts_and_strict_kl()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1361,7 +1452,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok patch_m1=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

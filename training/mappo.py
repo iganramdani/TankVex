@@ -151,6 +151,26 @@ def multi_head_distributions(
     )
 
 
+def strict_masked_kl_divergence(
+    cur_logits: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ref_logits: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    action_masks: torch.Tensor,
+) -> torch.Tensor:
+    """Computes KL(cur || ref) strictly over legal actions with explicit zeroing of illegal slots."""
+    masked_cur = TankActorNet.apply_action_masks(cur_logits, action_masks)
+    masked_ref = TankActorNet.apply_action_masks(ref_logits, action_masks)
+    splits = torch.split(action_masks, HEAD_DIMS, dim=-1)
+    total_kl = torch.zeros(cur_logits[0].shape[:-1], dtype=cur_logits[0].dtype, device=cur_logits[0].device)
+    for lg_c, lg_r, mk in zip(masked_cur, masked_ref, splits):
+        valid = mk > 0.5
+        log_p_c = torch.log_softmax(lg_c, dim=-1)
+        log_p_r = torch.log_softmax(lg_r, dim=-1)
+        p_c = torch.softmax(lg_c, dim=-1)
+        term = torch.where(valid, p_c * (log_p_c - log_p_r), torch.zeros_like(p_c))
+        total_kl = total_kl + term.sum(dim=-1)
+    return torch.clamp(total_kl, min=0.0)
+
+
 def sample_masked_actions(
     actor: TankActorNet,
     obs_batch: Dict[str, torch.Tensor],
@@ -707,11 +727,9 @@ class MAPPOTrainer:
                             bt.reshape(t_len * b_agents, -1),
                             bf.reshape(t_len * b_agents, -1),
                         )
-                        bc_dists = multi_head_distributions(bc_flat, am)
-                    kl_elem = sum(
-                        kl_divergence(d_c, d_b) for d_c, d_b in zip(dists, bc_dists)
-                    ).reshape(t_len, b_e, n_a)
-                    kl_elem = torch.clamp(kl_elem, min=0.0)
+                    kl_elem = strict_masked_kl_divergence(flat_logits, bc_flat, am).reshape(
+                        t_len, b_e, n_a
+                    )
                     kl_bc_loss = (kl_elem * alive).sum() / denom
                     actor_loss = actor_loss + kl_bc_coef * kl_bc_loss
                     kl_bc_val = float(((kl_elem * alive).sum() / mb_alive_sum).item())

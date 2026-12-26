@@ -77,7 +77,8 @@ class TankActorNet(nn.Module):
         )
 
         # Fuse self/terrain/global (96) + ally mean+max (2*entity_dim) + enemy mean+max (2*entity_dim)
-        fused_dim = 96 + 4 * entity_dim
+        # + normalized counts (ally_count/9, enemy_count/10)
+        fused_dim = 96 + 4 * entity_dim + 2
         self.fuse = nn.Sequential(
             nn.Linear(fused_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -87,8 +88,22 @@ class TankActorNet(nn.Module):
 
         self.head_move = nn.Linear(hidden_dim, HEAD_DIMS[0])
         self.head_speed = nn.Linear(hidden_dim, HEAD_DIMS[1])
-        self.head_target = nn.Linear(hidden_dim, HEAD_DIMS[2])
+        # Permutation-equivariant pointer head for enemy slots 0..9 + special slots 10..11
+        self.target_query = nn.Linear(hidden_dim, entity_dim)
+        self.target_key = nn.Linear(entity_dim, entity_dim)
+        self.target_scale = float(entity_dim) ** -0.5
+        self.head_target_special = nn.Linear(hidden_dim, 2)
         self.head_fire = nn.Linear(hidden_dim, HEAD_DIMS[3])
+
+    def _compute_target_logits(
+        self, h_out: torch.Tensor, enemy_emb: torch.Tensor
+    ) -> torch.Tensor:
+        """Scores enemy slots 0..9 via scaled dot-product pointer + special slots 10..11."""
+        q = self.target_query(h_out).unsqueeze(1)  # [N, 1, D]
+        k = self.target_key(enemy_emb)  # [N, MAX_ENEMY_SLOTS, D]
+        slot_logits = (q * k).sum(dim=-1) * self.target_scale  # [N, 10]
+        special_logits = self.head_target_special(h_out)  # [N, 2]
+        return torch.cat([slot_logits, special_logits], dim=-1)  # [N, 12]
 
     def encode_obs(
         self,
@@ -99,18 +114,26 @@ class TankActorNet(nn.Module):
         enemy_tokens: torch.Tensor,
         enemy_mask: torch.Tensor,
         global_vec: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Encodes [N, ...] local fog-safe observations into fused GRU input and alive mask."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encodes [N, ...] local fog-safe observations into (fused GRU input, alive_mask, enemy_emb)."""
         # Class one-hot is at self_vec[:, 19:23]; alive=11, disabled=12
         cls_emb = self.class_proj(self_vec[:, 19:23])
         alive_mask = self_vec[:, 11:12] * (1.0 - self_vec[:, 12:13])
 
         s_feat = self.self_enc(torch.cat([self_vec, terrain, global_vec, cls_emb], dim=-1))
         a_feat = masked_mean_max_pool(self.ally_enc(ally_tokens), ally_mask)
-        e_feat = masked_mean_max_pool(self.enemy_enc(enemy_tokens), enemy_mask)
+        enemy_emb = self.enemy_enc(enemy_tokens)
+        e_feat = masked_mean_max_pool(enemy_emb, enemy_mask)
 
-        x = self.fuse(torch.cat([s_feat, a_feat, e_feat], dim=-1))
-        return x, alive_mask
+        ally_count = ally_mask.to(dtype=s_feat.dtype).sum(dim=1, keepdim=True) / float(
+            MAX_ALLY_SLOTS
+        )
+        enemy_count = enemy_mask.to(dtype=s_feat.dtype).sum(dim=1, keepdim=True) / float(
+            MAX_ENEMY_SLOTS
+        )
+
+        x = self.fuse(torch.cat([s_feat, a_feat, e_feat, ally_count, enemy_count], dim=-1))
+        return x, alive_mask, enemy_emb
 
     def forward(
         self,
@@ -123,7 +146,7 @@ class TankActorNet(nn.Module):
         global_vec: torch.Tensor,
         h_in: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        x, alive_mask = self.encode_obs(
+        x, alive_mask, enemy_emb = self.encode_obs(
             self_vec, terrain, ally_tokens, ally_mask, enemy_tokens, enemy_mask, global_vec
         )
         h_next = self.gru(x, h_in)
@@ -132,7 +155,7 @@ class TankActorNet(nn.Module):
 
         move_logits = self.head_move(h_out)
         speed_logits = self.head_speed(h_out)
-        target_logits = self.head_target(h_out)
+        target_logits = self._compute_target_logits(h_out, enemy_emb)
         fire_logits = self.head_fire(h_out)
         return move_logits, speed_logits, target_logits, fire_logits, h_out
 
@@ -156,7 +179,7 @@ class TankActorNet(nn.Module):
         t_len, batch_size = self_vec.shape[0], self_vec.shape[1]
         tb = t_len * batch_size
 
-        x_flat, alive_flat = self.encode_obs(
+        x_flat, alive_flat, enemy_emb_flat = self.encode_obs(
             self_vec.reshape(tb, SELF_DIM),
             terrain.reshape(tb, TERRAIN_DIM),
             ally_tokens.reshape(tb, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM),
@@ -182,7 +205,9 @@ class TankActorNet(nn.Module):
 
         move_logits = self.head_move(h_flat).reshape(t_len, batch_size, HEAD_DIMS[0])
         speed_logits = self.head_speed(h_flat).reshape(t_len, batch_size, HEAD_DIMS[1])
-        target_logits = self.head_target(h_flat).reshape(t_len, batch_size, HEAD_DIMS[2])
+        target_logits = self._compute_target_logits(h_flat, enemy_emb_flat).reshape(
+            t_len, batch_size, HEAD_DIMS[2]
+        )
         fire_logits = self.head_fire(h_flat).reshape(t_len, batch_size, HEAD_DIMS[3])
         return move_logits, speed_logits, target_logits, fire_logits, h
 
@@ -213,7 +238,7 @@ class TankCentralCriticNet(nn.Module):
             nn.GELU(),
         )
         self.value_head = nn.Sequential(
-            nn.Linear(2 * entity_dim + GLOBAL_DIM, hidden_dim),
+            nn.Linear(2 * entity_dim + GLOBAL_DIM + 1, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, 1),
@@ -228,7 +253,8 @@ class TankCentralCriticNet(nn.Module):
         """Returns scalar value estimate [B_env, 1] over variable 1..20 active tanks."""
         ent = self.entity_enc(critic_tokens)
         pooled = masked_mean_max_pool(ent, critic_mask)
-        return self.value_head(torch.cat([pooled, global_vec], dim=-1))
+        active_count = critic_mask.to(dtype=pooled.dtype).sum(dim=1, keepdim=True) / 20.0
+        return self.value_head(torch.cat([pooled, global_vec, active_count], dim=-1))
 
 
 def count_parameters(module: nn.Module) -> Dict[str, int]:
