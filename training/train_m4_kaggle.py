@@ -633,7 +633,7 @@ def train_m4(args: argparse.Namespace) -> None:
 
     vec = TankVexVecEnv(num_envs=cfg.num_envs)
     buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
-    _, my_slots, my_rep_slot = build_team_slots(
+    env_teams, my_slots, my_rep_slot = build_team_slots(
         cfg.num_envs, cfg.n_per_team, mirror_teams=cfg.mirror_teams
     )
     env_idx_1d = np.arange(cfg.num_envs, dtype=np.int64)
