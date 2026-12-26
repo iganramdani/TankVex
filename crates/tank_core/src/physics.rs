@@ -11,9 +11,13 @@ use crate::map::{MapGrid, CELL_SIZE_MM, GRID_H, GRID_W, MAP_HEIGHT_MM, MAP_WIDTH
 use crate::projectile::{swept_segment_vs_obb, Projectile};
 use crate::state::{WorldState, MAX_PROJECTILES};
 
+pub const IDLE_EXPOSURE_TICKS: u16 = 1_350;
+pub const IDLE_RESET_RADIUS_MM: i64 = 25_000;
+
 pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction]) {
     state.tick += 1;
     state.events.clear();
+    let prev_hp = state.hp;
     if state.tick == 1 {
         update_detection(state, map);
     }
@@ -334,6 +338,30 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         }
     }
 
+    // 3.5. Anti-stalemate 45s idle-exposure counter (integer mm anti-dithering anchor >= 25m or combat reset)
+    for i in 0..state.active_tanks {
+        if !state.alive[i] || state.disabled[i] {
+            state.idle_ticks[i] = 0;
+            continue;
+        }
+        let dist_anchor = distance_mm(
+            state.x_mm[i],
+            state.y_mm[i],
+            state.idle_anchor_x_mm[i],
+            state.idle_anchor_y_mm[i],
+        );
+        if dist_anchor >= IDLE_RESET_RADIUS_MM
+            || state.fired_this_tick[i]
+            || state.hp[i] < prev_hp[i]
+        {
+            state.idle_ticks[i] = 0;
+            state.idle_anchor_x_mm[i] = state.x_mm[i];
+            state.idle_anchor_y_mm[i] = state.y_mm[i];
+        } else {
+            state.idle_ticks[i] = state.idle_ticks[i].saturating_add(1);
+        }
+    }
+
     // 4. End-of-tick LOS cell invalidation & asymmetric fog-of-war detection (zero 1-tick stale obs at 5 Hz)
     update_detection(state, map);
 }
@@ -371,47 +399,50 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                 state.enemy_visible[team][e] = false;
                 continue;
             }
-            let mut spotted = false;
-            for o in 0..n {
-                if state.team[o] as usize != team || !state.alive[o] || state.disabled[o] {
-                    continue;
-                }
-                let dist = distance_mm(state.x_mm[o], state.y_mm[o], state.x_mm[e], state.y_mm[e]);
-                let ospec = spec_for(state.class[o]);
-                let view_mm = ospec.view_range_mm as i64;
-                let recently_fired_reveal = state.fired_this_tick[e]
-                    || (state.last_fired_tick[e] > 0
-                        && state.tick.saturating_sub(state.last_fired_tick[e]) < 6);
-                if recently_fired_reveal
-                    && dist <= FIRING_REVEAL_RANGE_MM
-                    && state.los.query_or_update(
-                        map,
-                        o,
-                        state.x_mm[o],
-                        state.y_mm[o],
-                        e,
-                        state.x_mm[e],
-                        state.y_mm[e],
-                        true,
-                    )
-                {
-                    spotted = true;
-                    break;
-                }
-                if dist <= view_mm
-                    && state.los.query_or_update(
-                        map,
-                        o,
-                        state.x_mm[o],
-                        state.y_mm[o],
-                        e,
-                        state.x_mm[e],
-                        state.y_mm[e],
-                        force_geom,
-                    )
-                {
-                    spotted = true;
-                    break;
+            let mut spotted = state.idle_ticks[e] >= IDLE_EXPOSURE_TICKS;
+            if !spotted {
+                for o in 0..n {
+                    if state.team[o] as usize != team || !state.alive[o] || state.disabled[o] {
+                        continue;
+                    }
+                    let dist =
+                        distance_mm(state.x_mm[o], state.y_mm[o], state.x_mm[e], state.y_mm[e]);
+                    let ospec = spec_for(state.class[o]);
+                    let view_mm = ospec.view_range_mm as i64;
+                    let recently_fired_reveal = state.fired_this_tick[e]
+                        || (state.last_fired_tick[e] > 0
+                            && state.tick.saturating_sub(state.last_fired_tick[e]) < 6);
+                    if recently_fired_reveal
+                        && dist <= FIRING_REVEAL_RANGE_MM
+                        && state.los.query_or_update(
+                            map,
+                            o,
+                            state.x_mm[o],
+                            state.y_mm[o],
+                            e,
+                            state.x_mm[e],
+                            state.y_mm[e],
+                            true,
+                        )
+                    {
+                        spotted = true;
+                        break;
+                    }
+                    if dist <= view_mm
+                        && state.los.query_or_update(
+                            map,
+                            o,
+                            state.x_mm[o],
+                            state.y_mm[o],
+                            e,
+                            state.x_mm[e],
+                            state.y_mm[e],
+                            force_geom,
+                        )
+                    {
+                        spotted = true;
+                        break;
+                    }
                 }
             }
             if spotted {

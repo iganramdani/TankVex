@@ -60,5 +60,5 @@ jobs:
         run: |
           OUT=$(cargo run --release --bin m1_bench -p tank_core)
           echo "$OUT"
-          echo "$OUT" | grep -q "hash=0x3e40faec2b48c156"
-          echo "$OUT" | grep -q "hash=0x9730468946bef43d"
+          echo "$OUT" | grep -q "hash=0x57fa4128e26dc15c"
+          echo "$OUT" | grep -q "hash=0x3c3bf9fe1c1eea97"

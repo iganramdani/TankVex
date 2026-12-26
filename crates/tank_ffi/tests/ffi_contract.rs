@@ -177,7 +177,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         }
         let mut hash = 0u64;
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0x3e40_faec_2b48_c156);
+        assert_eq!(hash, 0x7ad9_b423_7d69_c0f5);
 
         // Batch B: FFI atomic pre-validation negative-path test (bad out_obs must NOT mutate state)
         let mut bad_obs = bufs.obs_mut();
@@ -245,7 +245,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
             );
         }
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0x9730_4689_46be_f43d);
+        assert_eq!(hash, 0x3c3b_f9fe_1c1e_ea97);
 
         assert_eq!(tank_env_destroy(handle), TANK_OK);
     }

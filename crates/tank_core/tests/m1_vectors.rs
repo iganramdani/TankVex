@@ -660,3 +660,56 @@ fn test_batch_b_atan2_precision_obb_t0_and_event_priority() {
         "High-priority FriendlyFire must evict lower-priority FirstContact"
     );
 }
+
+#[test]
+fn test_idle_exposure_45s_and_anti_dithering_reset() {
+    let map =
+        MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap();
+    let mut state = WorldState::new(9001);
+    // Spawn two tanks far apart (behind central ridge, no LOS)
+    let a = state.spawn_tank(0, TankClass::Medium, 150_000, 150_000, 0);
+    let b = state.spawn_tank(1, TankClass::Medium, 850_000, 850_000, 32_768);
+    let hold = [TankAction::default(); 2];
+
+    // 1. Micro-wiggle (< 25m) must NOT reset idle_ticks
+    for _ in 0..100 {
+        step_world(&mut state, &map, &hold);
+    }
+    assert_eq!(state.idle_ticks[a], 100);
+    state.x_mm[a] += 10_000; // +10m (< 25m radius)
+    step_world(&mut state, &map, &hold);
+    assert_eq!(
+        state.idle_ticks[a], 101,
+        "10m micro-wiggle must not reset idle_ticks"
+    );
+    assert!(
+        !state.enemy_visible[1][a],
+        "Must not be exposed before 1350 ticks"
+    );
+
+    // 2. Reaching 1350 ticks (45s at 30 Hz) exposes tank via official spotted pipeline
+    for _ in 0..(1_350 - 101) {
+        step_world(&mut state, &map, &hold);
+    }
+    assert_eq!(state.idle_ticks[a], 1_350);
+    assert!(
+        state.enemy_visible[1][a] && state.enemy_known[1][a],
+        "Tank idle for 45s (1350 ticks) must be spotted by opposing team"
+    );
+    assert!(
+        state.enemy_visible[0][b],
+        "Opposing idle tank must also be spotted"
+    );
+
+    // 3. Moving >= 25m from anchor resets idle_ticks and clears idle exposure
+    state.x_mm[a] = state.idle_anchor_x_mm[a] + 25_000;
+    step_world(&mut state, &map, &hold);
+    assert_eq!(
+        state.idle_ticks[a], 0,
+        "Displacement >= 25m must reset idle_ticks"
+    );
+    assert!(
+        !state.enemy_visible[1][a],
+        "Resetting idle_ticks must clear exposure when out of LOS"
+    );
+}

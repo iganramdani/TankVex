@@ -33,6 +33,8 @@ pub struct WorldState {
     pub track_hp: [i32; MAX_TANKS],
     pub gun_hp: [i32; MAX_TANKS],
     pub idle_ticks: [u16; MAX_TANKS],
+    pub idle_anchor_x_mm: [i32; MAX_TANKS],
+    pub idle_anchor_y_mm: [i32; MAX_TANKS],
     pub stuck_ticks: [u16; MAX_TANKS],
     pub fired_this_tick: [bool; MAX_TANKS],
     pub last_fired_tick: [u32; MAX_TANKS],
@@ -74,6 +76,8 @@ impl WorldState {
             track_hp: [200; MAX_TANKS],
             gun_hp: [200; MAX_TANKS],
             idle_ticks: [0; MAX_TANKS],
+            idle_anchor_x_mm: [0; MAX_TANKS],
+            idle_anchor_y_mm: [0; MAX_TANKS],
             stuck_ticks: [0; MAX_TANKS],
             fired_this_tick: [false; MAX_TANKS],
             last_fired_tick: [0; MAX_TANKS],
@@ -121,6 +125,8 @@ impl WorldState {
         self.track_hp[id] = 200;
         self.gun_hp[id] = 200;
         self.idle_ticks[id] = 0;
+        self.idle_anchor_x_mm[id] = x_mm;
+        self.idle_anchor_y_mm[id] = y_mm;
         self.stuck_ticks[id] = 0;
         self.fired_this_tick[id] = false;
         self.last_fired_tick[id] = 0;
@@ -167,6 +173,8 @@ impl WorldState {
             h.write_i32(self.track_hp[i]);
             h.write_i32(self.gun_hp[i]);
             h.write_u16(self.idle_ticks[i]);
+            h.write_i32(self.idle_anchor_x_mm[i]);
+            h.write_i32(self.idle_anchor_y_mm[i]);
             h.write_u16(self.stuck_ticks[i]);
             h.write_u8(self.fired_this_tick[i] as u8);
             h.write_u32(self.last_fired_tick[i]);
