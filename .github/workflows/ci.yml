@@ -30,7 +30,8 @@ jobs:
         run: cargo build --release -p tank_ffi
       - name: Run M3 Python FFI parity, fog-isolation & throughput gate
         run: |
-          python3 -m pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu -r training/requirements-m4.txt
+          python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pip install --quiet -r training/requirements-m4.txt
           python3 training/test_m3_parity.py
       - name: Run M4 Live-FFI BC + MAPPO Integration Gate & ONNX Export Parity
         run: |
