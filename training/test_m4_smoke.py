@@ -428,7 +428,13 @@ def test_registry_and_promotion_gate() -> None:
             "SniperOverwatch": {"win_rate": 0.63},
         },
     }
-    g_pass = evaluate_promotion_gate(pass_metrics, prev_champion_wr=0.55)
+    g_missing = evaluate_promotion_gate(pass_metrics, prev_champion_wr=0.55)
+    assert not g_missing["promoted"]
+    g_pass = evaluate_promotion_gate(
+        pass_metrics,
+        prev_champion_wr=0.55,
+        behavior_audit={"fire_utilization_rate": 0.25, "stuck_step_rate": 0.02},
+    )
     assert g_pass["promoted"]
 
     with tempfile.TemporaryDirectory() as tmp:
