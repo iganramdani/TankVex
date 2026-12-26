@@ -43,7 +43,7 @@ def evaluate_promotion_gate(
     behavior_audit: Optional[Dict[str, Any]] = None,
     min_fire_rate: float = 0.05,
     max_draw_rate: float = 0.20,
-    max_stuck_rate: float = 0.10,
+    max_stuck_rate: float = 0.05,
 ) -> Dict[str, Any]:
     """Evaluates M4 promotion gate: aggregate WR, anti-collapse, vs prev champion, & 5-gate behavior."""
     agg_wr = float(gauntlet_metrics.get("aggregate_win_rate", 0.0))
@@ -65,16 +65,16 @@ def evaluate_promotion_gate(
 
     if behavior_audit is not None:
         fire_rate = float(behavior_audit.get("fire_utilization_rate", 0.0))
-        stuck_rate = float(behavior_audit.get("stuck_step_rate", 0.0))
+        stuck_rate = float(behavior_audit.get("stuck_step_rate", 1.0))
         pass_fire = fire_rate >= min_fire_rate
         pass_draw = draw_rate <= max_draw_rate
         pass_stuck = stuck_rate <= max_stuck_rate
     else:
         fire_rate = None
         stuck_rate = None
-        pass_fire = True
-        pass_draw = True
-        pass_stuck = True
+        pass_fire = False
+        pass_draw = False
+        pass_stuck = False
 
     promoted = bool(pass_agg and pass_floor and pass_prev and pass_fire and pass_draw and pass_stuck)
 

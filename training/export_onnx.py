@@ -43,7 +43,7 @@ def make_dummy_inputs(batch_size: int = 20, hidden_dim: int = 128) -> tuple:
     self_vec[:, 12] = 0.0  # not disabled
     self_vec[:, 19:23] = 0.0
     self_vec[:, 19] = 1.0  # Light class one-hot
-    terrain = torch.randint(0, 2, (batch_size, TERRAIN_DIM)).to(torch.float32)
+    terrain = torch.rand((batch_size, TERRAIN_DIM), dtype=torch.float32)
     ally_tokens = torch.randn(batch_size, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM, dtype=torch.float32)
     ally_mask = torch.ones(batch_size, MAX_ALLY_SLOTS, dtype=torch.float32)
     enemy_tokens = torch.randn(batch_size, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM, dtype=torch.float32)
@@ -79,8 +79,11 @@ def export_and_benchmark(
     else:
         export_actor = TankActorNet(hidden_dim=hidden_dim).eval()
         if checkpoint_path is not None:
-            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
-            sd = ckpt["actor_state_dict"] if isinstance(ckpt, dict) and "actor_state_dict" in ckpt else ckpt
+            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+            if isinstance(ckpt, dict):
+                sd = ckpt.get("actor", ckpt.get("actor_state_dict", ckpt))
+            else:
+                sd = ckpt
             export_actor.load_state_dict(sd)
     actor = export_actor
     params = count_parameters(actor)
@@ -107,10 +110,12 @@ def export_and_benchmark(
     with torch.no_grad():
         pt_outs = [t.numpy() for t in actor(*dummy)]
 
+    dynamic_axes = {name: {0: "batch"} for name in input_names + output_names}
     export_kwargs = dict(
         f=str(out_path),
         input_names=input_names,
         output_names=output_names,
+        dynamic_axes=dynamic_axes,
         opset_version=17,
         do_constant_folding=True,
     )

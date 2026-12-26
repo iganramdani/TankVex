@@ -15,9 +15,7 @@ use tank_core::observation::{
     MAX_ALLY_SLOTS, MAX_ENEMY_SLOTS, SELF_DIM, TERRAIN_DIM,
 };
 use tank_core::physics::step_world;
-use tank_core::reward::{
-    hp_delta_reward, team_combat_power, FF_SAFETY_CAP, REWARD_ELIM_WIN, REWARD_TIMEOUT_WIN,
-};
+use tank_core::reward::{hp_delta_reward, FF_SAFETY_CAP, REWARD_ELIM_WIN};
 use tank_core::rule_bot::{decide_action, RuleBotPersonality};
 use tank_core::state::{WorldState, MAX_TANKS};
 
@@ -201,16 +199,8 @@ fn evaluate_match_status(state: &WorldState) -> (u8, u8, u8, u8) {
         return (1, 0, t0, t1);
     }
     if state.tick >= TANK_MAX_MATCH_TICKS {
-        let p0 = team_combat_power(state, 0);
-        let p1 = team_combat_power(state, 1);
-        let winner = if p0 > p1 {
-            0
-        } else if p1 > p0 {
-            1
-        } else {
-            2
-        };
-        return (2, winner, t0, t1);
+        // Elimination-First rule (Core Law #1): timeout without elimination is always a Draw (no chip-and-stall tiebreak)
+        return (2, 2, t0, t1);
     }
     (0, 2, t0, t1)
 }
@@ -683,15 +673,12 @@ pub unsafe extern "C" fn tank_env_step(
         let mut r_win_team = [0.0f32; 2];
         if done != 0 && !env.win_awarded {
             env.win_awarded = true;
-            let mag = if done == 1 {
-                REWARD_ELIM_WIN
-            } else {
-                REWARD_TIMEOUT_WIN
-            };
-            if winner == 0 {
-                r_win_team = [mag, -mag];
-            } else if winner == 1 {
-                r_win_team = [-mag, mag];
+            if done == 1 {
+                if winner == 0 {
+                    r_win_team = [REWARD_ELIM_WIN, -REWARD_ELIM_WIN];
+                } else if winner == 1 {
+                    r_win_team = [-REWARD_ELIM_WIN, REWARD_ELIM_WIN];
+                }
             }
         }
 
