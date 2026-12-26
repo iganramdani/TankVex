@@ -434,7 +434,7 @@ def compute_active_stuck_penalty(
     if weight <= 0.0:
         return np.zeros(e_n, dtype=np.float32), np.zeros(e_n, dtype=np.bool_)
     alive = (next_self_vec[:, :, 11] > 0.5) & (next_self_vec[:, :, 12] < 0.5)
-    active_stuck = alive & (next_self_vec[:, :, 16] > 0.5) & (move_dirs < 8)
+    active_stuck = alive & (next_self_vec[:, :, 16] > 0.2) & (move_dirs < 8)
     alive_cnt = np.maximum(alive.sum(axis=1), 1)
     stuck_frac = active_stuck.sum(axis=1).astype(np.float32) / alive_cnt.astype(np.float32)
     raw_pen = (weight * stuck_frac).astype(np.float32)
@@ -782,6 +782,7 @@ def train_m4(args: argparse.Namespace) -> None:
             trainer.critic.eval()
             r_stuck_sum = 0.0
             r_stuck_count = 0
+            r_stuck_trig_count = 0
             ep_done_count = 0
             ep_cap_hit_count = 0
 
@@ -856,6 +857,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 )
                 r_stuck_sum += float(np.sum(r_stuck))
                 r_stuck_count += int(r_stuck.size)
+                r_stuck_trig_count += int(np.sum(r_stuck < 0.0))
 
                 buf.add(
                     self_vec=s_vec,
@@ -932,6 +934,7 @@ def train_m4(args: argparse.Namespace) -> None:
             total_env_steps = upd * cfg.num_envs * cfg.rollout_steps
             env_steps_per_s = total_env_steps / max(elapsed, 1e-6)
             r_stk_mean = r_stuck_sum / max(1, r_stuck_count)
+            stk_trig_rate = r_stuck_trig_count / max(1, r_stuck_count)
             stk_cap_rate = ep_cap_hit_count / max(1, ep_done_count)
             print(
                 f"M4_UPDATE step={int(stats['update_step'])} frozen={int(stats['actor_frozen'])} "
@@ -942,7 +945,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 f"klbc={stats['kl_bc']:.4f}({stats['kl_bc_coef']:.3f}) "
                 f"ent={stats['entropy']:.3f} r_win={stats['r_win_mean']:.4f} "
                 f"r_hp={stats['r_hp_mean']:.4f} r_ff={stats['r_ff_mean']:.4f} "
-                f"r_stk={r_stk_mean:.5f} stk_cap={stk_cap_rate:.3f} "
+                f"r_stk={r_stk_mean:.5f} stk_trig={stk_trig_rate:.4f} stk_cap={stk_cap_rate:.3f} "
                 f"env_steps_s={env_steps_per_s:.1f} elapsed_s={elapsed:.1f}",
                 flush=True,
             )

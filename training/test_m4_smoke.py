@@ -1109,6 +1109,14 @@ def test_v3_6_active_stuck_penalty_and_dual_slot4() -> None:
     r_zero, cap_zero = compute_active_stuck_penalty(sv, move_dirs, np.zeros(2, dtype=np.float32), weight=0.0, cap=0.05)
     assert np.all(r_zero == 0.0) and not np.any(cap_zero)
 
+    # Stage 1 threshold sv[16] > 0.2 (~9 ticks): 0.25 triggers, 0.15 does not
+    sv_thr = sv.copy()
+    sv_thr[0, :, 16] = 0.25
+    sv_thr[1, :, 16] = 0.15
+    r_thr, _ = compute_active_stuck_penalty(sv_thr, move_dirs, np.zeros(2, dtype=np.float32), weight=0.002, cap=0.30)
+    assert np.isclose(r_thr[0], -0.001, atol=1e-7), r_thr
+    assert np.isclose(r_thr[1], 0.0, atol=1e-9), r_thr
+
     # 2) Verify dual-slot4 launcher waves & exact S1/S2 flags
     ns = argparse.Namespace(
         mode="dual-slot4",
