@@ -29,6 +29,7 @@ extern "C" {
 #define TANK_CRITIC_TOKEN_DIM 20u
 #define TANK_ACTION_DIM 4u
 #define TANK_ACTION_MASK_DIM 26u /* move_dir[9] + speed[3] + target[12] + fire[2] */
+#define TANK_EVENT_KIND_COUNT 14u
 
 /* Integer error codes (Rust never panics across FFI boundary) */
 #define TANK_OK 0
@@ -140,6 +141,12 @@ int32_t tank_env_rule_bot_actions(
 int32_t tank_env_state_hash(
     const TankEnvHandle *handle,
     uint64_t *out_hash
+);
+
+int32_t tank_env_get_event_counts(
+    const TankEnvHandle *handle,
+    uint32_t *out_counts,
+    size_t out_len
 );
 
 #ifdef __cplusplus
