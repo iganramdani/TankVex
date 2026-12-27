@@ -21,6 +21,7 @@ import copy
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 import time
@@ -767,6 +768,7 @@ def train_m4(args: argparse.Namespace) -> None:
     )
     env_idx_1d = np.arange(cfg.num_envs, dtype=np.int64)
     trajectory_rows: List[str] = []
+    screen_records: List[Dict[str, Any]] = []
     last_stats: Optional[Dict[str, float]] = None
 
     try:
@@ -1176,7 +1178,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 torch.save(trainer.state_dict(), str(autosave_path))
 
             if upd % args.eval_every == 0 or upd == args.total_updates:
-                _, audit_u, _, _ = run_and_register_gauntlet(
+                metrics_u, audit_u, gate_u, manifest_u = run_and_register_gauntlet(
                     int(stats["update_step"]),
                     trainer,
                     cfg,
@@ -1187,6 +1189,16 @@ def train_m4(args: argparse.Namespace) -> None:
                     trajectory_rows,
                     last_stats,
                 )
+                rec_u: Dict[str, Any] = {
+                    "step": int(stats["update_step"]),
+                    "ckpt_id": manifest_u.parent.name,
+                    "weights_path": str(manifest_u.parent / "weights.pt"),
+                    "agg_wr": float(metrics_u["aggregate_win_rate"]),
+                    "worst_p": float(gate_u["worst_personality_win_rate"]),
+                    "mirror_draw": 0.0,
+                    "vs_u200_wr": 0.0,
+                    "vs_u200_draw": 0.0,
+                }
                 if league is not None:
                     added_snap, pool_wr = league.maybe_add_snapshot(trainer.actor)
                     from training.eval_gauntlet import _run_batched_matches
@@ -1240,6 +1252,10 @@ def train_m4(args: argparse.Namespace) -> None:
                         f"vs_u200_wr={v_wr:.3f} vs_u200_draw={v_draw:.3f} vs_u200_shots={v_shots}",
                         flush=True,
                     )
+                    rec_u["mirror_draw"] = float(m_draw)
+                    rec_u["vs_u200_wr"] = float(v_wr)
+                    rec_u["vs_u200_draw"] = float(v_draw)
+                screen_records.append(rec_u)
                 if args.fail_fast_gates and upd < args.total_updates:
                     prune_reason = check_midrun_pruner_gate(audit_u, last_stats)
                     if prune_reason is not None:
@@ -1252,8 +1268,234 @@ def train_m4(args: argparse.Namespace) -> None:
                         sys.exit(2)
 
         _print_trajectory_summary(trajectory_rows)
+        if int(args.post_screen_top_k) > 0 and screen_records:
+            top_cands = rank_screen_candidates(
+                screen_records,
+                warmup_updates=cfg.critic_warmup_updates,
+                top_k=int(args.post_screen_top_k),
+            )
+            opp_anchor = league.snapshots[0] if (league is not None and league.snapshots) else None
+            best_rec: Optional[Dict[str, Any]] = None
+            best_tuple = (-1e9, -1e9, -1e9)
+            for rec in top_cands:
+                w_path = Path(rec["weights_path"])
+                if not w_path.is_file():
+                    continue
+                sd = torch.load(str(w_path), map_location=device, weights_only=False)
+                cand_actor = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
+                cand_actor.load_state_dict(sd["actor"] if "actor" in sd else sd)
+                t_s = time.perf_counter()
+                m_sc = run_batched_two_sided_screen(
+                    cand_actor,
+                    None,
+                    device,
+                    n_per_team=cfg.n_per_team,
+                    phase_id=float(args.eval_phase_id),
+                    ff_weight=float(args.eval_ff_weight),
+                )
+                print(
+                    f"SCREEN_2SIDE {rec['ckpt_id']} MIRROR {m_sc['wins']}W-{m_sc['losses']}L-{m_sc['draws']}D "
+                    f"avg_dur={m_sc['avg_dur_s']:.1f}s shots={m_sc['shots_per_g']:.1f} "
+                    f"kills={m_sc['kills_per_g']:.1f} ff={m_sc['ff_per_g']:.1f} ({time.perf_counter() - t_s:.1f}s)",
+                    flush=True,
+                )
+                v_wr = 0.0
+                v_dr = 0.0
+                if opp_anchor is not None:
+                    t_v = time.perf_counter()
+                    v_sc = run_batched_two_sided_screen(
+                        cand_actor,
+                        opp_anchor,
+                        device,
+                        n_per_team=cfg.n_per_team,
+                        phase_id=float(args.eval_phase_id),
+                        ff_weight=float(args.eval_ff_weight),
+                    )
+                    v_wr = float(v_sc["wr"])
+                    v_dr = float(v_sc["draw_rate"])
+                    print(
+                        f"SCREEN_2SIDE {rec['ckpt_id']} VS_U200 {v_sc['wins']}W-{v_sc['losses']}L-{v_sc['draws']}D "
+                        f"avg_dur={v_sc['avg_dur_s']:.1f}s shots={v_sc['shots_per_g']:.1f} "
+                        f"kills={v_sc['kills_per_g']:.1f} ff={v_sc['ff_per_g']:.1f} ({time.perf_counter() - t_v:.1f}s)",
+                        flush=True,
+                    )
+                rank_key = (
+                    float(rec["agg_wr"]) + 0.5 * float(rec["worst_p"]) + v_wr - float(m_sc["draw_rate"]) - 0.5 * v_dr,
+                    v_wr,
+                    -float(m_sc["draw_rate"]),
+                )
+                if rank_key > best_tuple:
+                    best_tuple = rank_key
+                    best_rec = rec
+            if best_rec is not None:
+                best_out = (
+                    Path(args.post_screen_best_out)
+                    if args.post_screen_best_out
+                    else Path(args.registry_dir) / "best_screened.pt"
+                )
+                best_out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(best_rec["weights_path"], str(best_out))
+                print(
+                    f"POST_SCREEN_BEST ckpt={best_rec['ckpt_id']} src={best_rec['weights_path']} dst={best_out}",
+                    flush=True,
+                )
     finally:
         vec.close()
+
+
+def rank_screen_candidates(
+    records: List[Dict[str, Any]],
+    warmup_updates: int,
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    """Rank registered checkpoints using in-loop gauntlet + league metrics."""
+    if not records or top_k <= 0:
+        return []
+    post_warmup = [r for r in records if int(r.get("step", 0)) > int(warmup_updates)]
+    pool = post_warmup if post_warmup else list(records)
+
+    def _score(r: Dict[str, Any]) -> float:
+        return (
+            float(r.get("agg_wr", 0.0))
+            + 0.5 * float(r.get("worst_p", 0.0))
+            + 0.8 * float(r.get("vs_u200_wr", 0.0))
+            - 0.8 * float(r.get("mirror_draw", 0.0))
+            - 0.5 * float(r.get("vs_u200_draw", 0.0))
+        )
+
+    ranked = sorted(pool, key=_score, reverse=True)
+    return ranked[: int(top_k)]
+
+
+def run_batched_two_sided_screen(
+    actor: TankActorNet,
+    opp_actor: Optional[TankActorNet],
+    device: torch.device,
+    n_per_team: int = 10,
+    seeds: Tuple[int, ...] = (9201, 9202, 9203, 9204),
+    phase_id: float = 2.0,
+    ff_weight: float = 1.0,
+) -> Dict[str, Any]:
+    """Run mirrored 2-sided batched evaluation (len(seeds)*2 envs in one batch) with full combat counters."""
+    actor.eval()
+    opp = actor if opp_actor is None else opp_actor
+    opp.eval()
+    specs = [
+        {
+            "seed": int(sd),
+            "map_id": si % 3,
+            "comp_mode": HET_2V2_COMPS[si % len(HET_2V2_COMPS)][0],
+            "actor_team": side,
+        }
+        for si, sd in enumerate(seeds)
+        for side in (0, 1)
+    ]
+    n_envs = len(specs)
+    vec = TankVexVecEnv(num_envs=n_envs)
+    try:
+        obs_list = []
+        for ei, sp in enumerate(specs):
+            o, _ = vec.envs[ei].reset(
+                seed=sp["seed"],
+                map_id=sp["map_id"],
+                comp_mode=sp["comp_mode"],
+                n_per_team=n_per_team,
+                phase_id=float(phase_id),
+                ff_weight=float(ff_weight),
+                opponent="self_play",
+            )
+            obs_list.append(o)
+        obs = {k: np.stack([o[k] for o in obs_list], axis=0) for k in obs_list[0]}
+
+        slots_t0 = np.arange(0, 2 * n_per_team, 2, dtype=np.int64)
+        slots_t1 = np.arange(1, 2 * n_per_team, 2, dtype=np.int64)
+        actor_slots = np.stack(
+            [slots_t0 if sp["actor_team"] == 0 else slots_t1 for sp in specs], axis=0
+        )
+        opp_slots = np.stack(
+            [slots_t1 if sp["actor_team"] == 0 else slots_t0 for sp in specs], axis=0
+        )
+
+        h_dim = int(actor.hidden_dim)
+        h_a = torch.zeros((n_envs, n_per_team, h_dim), dtype=torch.float32, device=device)
+        h_o = torch.zeros((n_envs, n_per_team, h_dim), dtype=torch.float32, device=device)
+        done_mask = np.zeros(n_envs, dtype=bool)
+        results: List[Optional[Dict[str, Any]]] = [None] * n_envs
+
+        while not bool(done_mask.all()):
+            active = np.flatnonzero(~done_mask)
+            n_act = len(active)
+            sub_obs = {k: v[active] for k, v in obs.items()}
+            b_a = n_act * n_per_team
+
+            def _infer(net: TankActorNet, sl: np.ndarray, h_in: torch.Tensor):
+                sv, ter, at, am, et, em, gv, actm = slice_team_obs(sub_obs, sl)
+                with torch.no_grad():
+                    a_t, _, _, h_next = sample_masked_actions(
+                        net,
+                        {
+                            "self_vec": torch.as_tensor(sv, device=device).reshape(b_a, -1),
+                            "terrain": torch.as_tensor(ter, device=device).reshape(b_a, -1),
+                            "ally_tokens": torch.as_tensor(at, device=device).reshape(b_a, at.shape[2], at.shape[3]),
+                            "ally_mask": torch.as_tensor(am, device=device).reshape(b_a, -1),
+                            "enemy_tokens": torch.as_tensor(et, device=device).reshape(b_a, et.shape[2], et.shape[3]),
+                            "enemy_mask": torch.as_tensor(em, device=device).reshape(b_a, -1),
+                            "global_vec": torch.as_tensor(gv, device=device).reshape(b_a, -1),
+                            "action_masks": torch.as_tensor(actm, device=device).reshape(b_a, -1),
+                        },
+                        h_in.reshape(b_a, h_dim),
+                        deterministic=True,
+                    )
+                return (
+                    a_t.cpu().numpy().reshape(n_act, n_per_team, 4).astype(np.uint8),
+                    h_next.reshape(n_act, n_per_team, h_dim),
+                )
+
+            act_a, h_a_next = _infer(actor, actor_slots[active], h_a[active])
+            act_o, h_o_next = _infer(opp, opp_slots[active], h_o[active])
+            h_a[active] = h_a_next
+            h_o[active] = h_o_next
+
+            next_obs_list = list(obs_list)
+            for idx, ei in enumerate(active):
+                full_act = np.zeros((20, 4), dtype=np.uint8)
+                full_act[actor_slots[ei]] = act_a[idx]
+                full_act[opp_slots[ei]] = act_o[idx]
+                no, _, d, info = vec.envs[ei].step(full_act, ticks_per_step=6)
+                next_obs_list[ei] = no
+                if d:
+                    done_mask[ei] = True
+                    ev = info.get("event_counts", {})
+                    results[ei] = {
+                        "winner": int(info.get("winner", 2)),
+                        "actor_team": int(specs[ei]["actor_team"]),
+                        "ticks": int(info.get("tick", 0)),
+                        "shots": int(ev.get("fire", 0)),
+                        "kills": int(ev.get("kill", 0)),
+                        "ff": int(ev.get("friendly_fire", 0)),
+                    }
+            obs_list = next_obs_list
+            obs = {k: np.stack([o[k] for o in obs_list], axis=0) for k in obs_list[0]}
+    finally:
+        vec.close()
+
+    fin = [r for r in results if r is not None]
+    n_g = max(1, len(fin))
+    wins = sum(1 for r in fin if r["winner"] == r["actor_team"])
+    draws = sum(1 for r in fin if r["winner"] == 2)
+    losses = len(fin) - wins - draws
+    return {
+        "games": len(fin),
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "wr": wins / n_g,
+        "draw_rate": draws / n_g,
+        "avg_dur_s": sum(r["ticks"] / 30.0 for r in fin) / n_g,
+        "shots_per_g": sum(r["shots"] for r in fin) / n_g,
+        "kills_per_g": sum(r["kills"] for r in fin) / n_g,
+        "ff_per_g": sum(r["ff"] for r in fin) / n_g,
+    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -1323,6 +1565,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--league-rulebot-envs", type=int, default=2)
     p.add_argument("--league-snapshot-wr-gate", type=float, default=0.60)
     p.add_argument("--league-init-snapshot", type=str, default=None)
+    # Optional post-training batched 2-sided screening (0 = disabled, backward-compatible)
+    p.add_argument("--post-screen-top-k", type=int, default=0)
+    p.add_argument("--post-screen-best-out", type=str, default=None)
     return p.parse_args()
 
 
