@@ -14,6 +14,7 @@ use crate::state::{
 };
 
 pub const IDLE_EXPOSURE_TICKS: u16 = 1_350;
+pub const RECON_NO_COMBAT_TICKS: u32 = 1_800; // 60s at 30 Hz anti-hide-and-seek radio ping
 pub const IDLE_RESET_RADIUS_MM: i64 = 25_000;
 pub const CREW_SWAP_LOCK_TICKS: u16 = 105; // 3.5s at 30 Hz
 pub const FRONT_MODULE_LOCK_TICKS: u16 = 90; // 3.0s at 30 Hz
@@ -384,6 +385,9 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             };
             let shooter_team = (p.team & 1) as usize;
             let victim_team = (state.team[ti] & 1) as usize;
+            if shooter_team != victim_team {
+                state.last_combat_tick = state.tick;
+            }
             let mut crew_lost = 0u8;
             let mut ammo_detonated = false;
 
@@ -565,7 +569,8 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                 state.enemy_visible[team][e] = false;
                 continue;
             }
-            let mut spotted = state.idle_ticks[e] >= IDLE_EXPOSURE_TICKS;
+            let recon_ping = state.tick.saturating_sub(state.last_combat_tick) >= RECON_NO_COMBAT_TICKS;
+            let mut spotted = recon_ping || state.idle_ticks[e] >= IDLE_EXPOSURE_TICKS;
             if !spotted {
                 for o in 0..n {
                     if state.team[o] as usize != team || !state.alive[o] || state.disabled[o] {
