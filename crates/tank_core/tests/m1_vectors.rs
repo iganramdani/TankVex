@@ -54,23 +54,6 @@ fn test_armor_and_pen_x800_vectors() {
 }
 
 #[test]
-fn test_ttk_vectors() {
-    let light = spec_for(TankClass::Light);
-    let medium = spec_for(TankClass::Medium);
-    let heavy = spec_for(TankClass::Heavy);
-
-    // Medium vs Light: alpha 220, HP 650 -> ceil = 3 hits, reload 7 s, first shot t=0 -> 14 s
-    let hits_ml = (light.hp_max + medium.alpha_damage - 1) / medium.alpha_damage;
-    assert_eq!(hits_ml, 3);
-    assert_eq!((hits_ml - 1) * (medium.reload_ticks as i32 / 30), 14);
-
-    // Heavy vs Heavy side/rear: alpha 340, HP 1300 -> ceil = 4 hits, reload 10 s -> 30 s
-    let hits_hh = (heavy.hp_max + heavy.alpha_damage - 1) / heavy.alpha_damage;
-    assert_eq!(hits_hh, 4);
-    assert_eq!((hits_hh - 1) * (heavy.reload_ticks as i32 / 30), 30);
-}
-
-#[test]
 fn test_swept_projectile_no_tunneling_vs_light_obb() {
     let light = spec_for(TankClass::Light);
     let mut p = Projectile::spawn(0, 0, TankClass::Medium, 100_000, 100_000, 0);
@@ -98,9 +81,9 @@ fn test_observation_dims_and_combat_power() {
     assert_eq!(GLOBAL_DIM, 7);
 
     let heavy = spec_for(TankClass::Heavy);
-    assert_eq!(tank_combat_power(heavy, heavy.hp_max, 4), 20_000);
-    assert_eq!(tank_combat_power(heavy, heavy.hp_max, 26), 20_000); // saturates at 4 shells
-    assert_eq!(tank_combat_power(heavy, heavy.hp_max, 0), 10_000);
+    assert_eq!(tank_combat_power(heavy, heavy.crew_max as i32, 4), 20_000);
+    assert_eq!(tank_combat_power(heavy, heavy.crew_max as i32, 26), 20_000); // saturates at 4 shells
+    assert_eq!(tank_combat_power(heavy, heavy.crew_max as i32, 0), 10_000);
 }
 
 #[test]
@@ -285,7 +268,7 @@ fn test_p0_5_last_shell_resolves_before_ammo_zero_disable() {
         "Tank must become disabled once ammo==0 and last shell resolved"
     );
     assert!(
-        s.hp[1] < spec_for(TankClass::Light).hp_max,
+        s.hp[1] < spec_for(TankClass::Light).crew_max as i32,
         "Last shell must have hit target!"
     );
 }
@@ -463,7 +446,7 @@ fn test_stuck_ticks_semantics_reset_on_stop_and_track_disabled() {
         step_world(&mut s, &map, &push_acts);
     }
     assert!(s.stuck_ticks[0] >= 20);
-    s.track_hp[0] = 0;
+    s.engine_lock_ticks[0] = 30;
     step_world(&mut s, &map, &push_acts);
     assert_eq!(
         s.stuck_ticks[0], 0,
@@ -712,4 +695,125 @@ fn test_idle_exposure_45s_and_anti_dithering_reset() {
         !state.enemy_visible[1][a],
         "Resetting idle_ticks must clear exposure when out of LOS"
     );
+}
+
+#[test]
+fn test_war_thunder_dm_guards_a_b_c_and_kill_conditions() {
+    use tank_core::event::EventKind;
+    use tank_core::state::{BIT_CMDR, BIT_DRIVER, BIT_GUNNER};
+    let map =
+        MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap();
+    let hold = [TankAction::default(); 2];
+
+    // 1. GUARD_A: Healthy Light fires -> normal reload; after CMDR KO -> +50% reload
+    let mut s_a = WorldState::new(7701);
+    let light = s_a.spawn_tank(0, TankClass::Light, 200_000, 200_000, 0);
+    let _target = s_a.spawn_tank(1, TankClass::Medium, 350_000, 200_000, 32_768);
+    let lspec = spec_for(TankClass::Light);
+    assert!(!s_a.loader_ko(light));
+    let fire_act = [
+        TankAction {
+            move_dir: 8,
+            speed_level: 0,
+            target_slot: 0,
+            fire_cmd: 1,
+        },
+        TankAction::default(),
+    ];
+    step_world(&mut s_a, &map, &fire_act);
+    assert_eq!(s_a.reload_ticks[light], lspec.reload_ticks);
+    s_a.reload_ticks[light] = 0;
+    s_a.crew_mask[light] &= !BIT_CMDR;
+    assert!(s_a.loader_ko(light) && s_a.cmdr_ko(light));
+    step_world(&mut s_a, &map, &fire_act);
+    assert_eq!(s_a.reload_ticks[light], (lspec.reload_ticks * 3) / 2);
+
+    // 2. GUARD_B + GUARD_C: Real rear penetrations -> 1st FPE (fpe 1->0, fire_ticks=180, no instant-kill)
+    // -> 2nd rear hit escalates to burnout (150t) -> 3rd rear hit during burnout is no-op -> FireBurnout
+    let mut s_b = WorldState::new(7702);
+    let atk = s_b.spawn_tank(0, TankClass::Medium, 200_000, 200_000, 0);
+    let def = s_b.spawn_tank(1, TankClass::Heavy, 220_000, 200_000, 0);
+    s_b.projectiles[0] = Projectile::spawn(atk as u8, 0, TankClass::Medium, 200_000, 200_000, 0);
+    step_world(&mut s_b, &map, &hold);
+    assert_eq!(
+        s_b.fpe_charges[def], 0,
+        "GUARD_B: fpe_charges must decrement immediately on 1st fire"
+    );
+    assert_eq!(s_b.fire_ticks[def], 180);
+    assert!(
+        s_b.alive[def] && !s_b.disabled[def],
+        "GUARD_C: 1st fire must NOT instant-kill"
+    );
+    assert!(s_b
+        .events
+        .as_slice()
+        .iter()
+        .any(|e| e.kind == EventKind::FireStart));
+
+    // 2nd rear penetration while 1st fire active -> escalates to burnout_ticks = 150
+    s_b.projectiles[0] = Projectile::spawn(atk as u8, 0, TankClass::Medium, 200_000, 200_000, 0);
+    step_world(&mut s_b, &map, &hold);
+    assert_eq!(s_b.fire_ticks[def], 0);
+    assert_eq!(s_b.burnout_ticks[def], 150);
+
+    // Step 10 ticks, then 3rd rear penetration -> must NOT reset burnout_ticks (stays 140->139)
+    for _ in 0..10 {
+        step_world(&mut s_b, &map, &hold);
+    }
+    assert_eq!(s_b.burnout_ticks[def], 140);
+    s_b.projectiles[0] = Projectile::spawn(atk as u8, 0, TankClass::Medium, 200_000, 200_000, 0);
+    step_world(&mut s_b, &map, &hold);
+    assert_eq!(
+        s_b.burnout_ticks[def], 139,
+        "GUARD_B: hit during burnout must not extend timer"
+    );
+    for _ in 0..139 {
+        step_world(&mut s_b, &map, &hold);
+    }
+    assert!(!s_b.alive[def] && s_b.hp[def] == 0);
+    assert!(s_b
+        .events
+        .as_slice()
+        .iter()
+        .any(|e| e.kind == EventKind::FireBurnout));
+
+    // 3. GUARD_C + Front/Side real penetrations: DRIVER 1->0 swap_move_lock, GUNNER 1->0 swap_gun_lock,
+    // ammo==0 -> 0% ammo_rack, crew<2 -> CrewKo
+    let mut s_c = WorldState::new(7703);
+    let atk_c = s_c.spawn_tank(0, TankClass::Heavy, 200_000, 200_000, 0);
+    let def_c = s_c.spawn_tank(1, TankClass::Medium, 220_000, 200_000, 32_768);
+    s_c.projectiles[0] = Projectile::spawn(atk_c as u8, 0, TankClass::Heavy, 200_000, 200_000, 0);
+    step_world(&mut s_c, &map, &hold);
+    assert_eq!(s_c.crew_mask[def_c] & BIT_DRIVER, 0);
+    assert_eq!(s_c.crew_mask[def_c] & BIT_GUNNER, 0);
+    assert_eq!(
+        s_c.swap_move_lock_ticks[def_c], 105,
+        "DRIVER 1->0 must trigger 105t swap_move_lock"
+    );
+    assert_eq!(
+        s_c.swap_gun_lock_ticks[def_c], 105,
+        "GUNNER 1->0 must trigger 105t swap_gun_lock"
+    );
+    assert_eq!(s_c.hp[def_c], s_c.crew_alive(def_c) as i32);
+
+    // Rotate def_c 90 deg and set ammo=0 so next hit from -X is SIDE hit -> 0% ammo_rack -> CrewKo
+    s_c.hull_brads[def_c] = 16_384;
+    s_c.ammo[def_c] = 0;
+    s_c.projectiles[0] = Projectile::spawn(atk_c as u8, 0, TankClass::Heavy, 200_000, 200_000, 0);
+    step_world(&mut s_c, &map, &hold);
+    assert_eq!(
+        s_c.swap_gun_lock_ticks[def_c], 104,
+        "GUARD_C: already-0 GUNNER must NOT re-trigger 105t swap_gun_lock"
+    );
+    assert!(!s_c.alive[def_c] && s_c.hp[def_c] == 0);
+    assert!(s_c
+        .events
+        .as_slice()
+        .iter()
+        .any(|e| e.kind == EventKind::CrewKo));
+    assert!(!s_c
+        .events
+        .as_slice()
+        .iter()
+        .any(|e| e.kind == EventKind::AmmoRackDetonation));
 }

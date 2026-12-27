@@ -334,7 +334,7 @@ unsafe fn export_obs_and_masks(env: &mut TankEnvHandle, out: &mut TankObsBuffers
         ct[4] = lut_cos_q15(env.state.turret_brads[i]) as f32 / 32_768.0;
         ct[5] = lut_sin_q15(env.state.turret_brads[i]) as f32 / 32_768.0;
         ct[6] = env.state.speed_mm_s[i] as f32 / spec.max_speed_mm_s.max(1) as f32;
-        ct[7] = env.state.hp[i] as f32 / spec.hp_max.max(1) as f32;
+        ct[7] = env.state.hp[i] as f32 / (spec.crew_max as i32).max(1) as f32;
         ct[8] = env.state.ammo[i] as f32 / spec.ammo_max.max(1) as f32;
         ct[9] = env.state.reload_ticks[i] as f32 / spec.reload_ticks.max(1) as f32;
         ct[10] = if alive { 1.0 } else { 0.0 };

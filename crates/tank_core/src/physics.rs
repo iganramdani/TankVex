@@ -1,7 +1,7 @@
 //! Deterministic 30 Hz movement integration, fog-of-war detection, swept projectile resolution, and step.
 
 use crate::action::TankAction;
-use crate::armor::{resolve_hit, ShellOutcome};
+use crate::armor::{base_armor_for_sector, resolve_hit, HitSector, ShellOutcome};
 use crate::class_table::spec_for;
 use crate::event::{EventKind, SimEvent};
 use crate::execution::{check_fire_legality, slew_toward};
@@ -9,17 +9,146 @@ use crate::fixed::{angle_diff_brads, atan2_brads, lut_cos_q15, lut_sin_q15, TICK
 use crate::los::{distance_mm, FIRING_REVEAL_RANGE_MM};
 use crate::map::{MapGrid, CELL_SIZE_MM, GRID_H, GRID_W, MAP_HEIGHT_MM, MAP_WIDTH_MM};
 use crate::projectile::{swept_segment_vs_obb, Projectile};
-use crate::state::{WorldState, MAX_PROJECTILES};
+use crate::state::{
+    WorldState, BIT_BOW, BIT_CMDR, BIT_DRIVER, BIT_GUNNER, BIT_LOADER, MAX_PROJECTILES, MAX_TANKS,
+};
 
 pub const IDLE_EXPOSURE_TICKS: u16 = 1_350;
 pub const IDLE_RESET_RADIUS_MM: i64 = 25_000;
+pub const CREW_SWAP_LOCK_TICKS: u16 = 105; // 3.5s at 30 Hz
+pub const FRONT_MODULE_LOCK_TICKS: u16 = 90; // 3.0s at 30 Hz
+pub const REAR_ENGINE_LOCK_TICKS: u16 = 150; // 5.0s at 30 Hz
+pub const FIRE_FPE_TICKS: u16 = 180; // 6.0s at 30 Hz
+pub const FIRE_BURNOUT_TICKS: u16 = 150; // 5.0s at 30 Hz
+pub const SIDE_AMMO_RACK_MAX_BPS: u64 = 3_500; // 35.0% max at full ammo, 0% when empty
+
+/// GUARD_C: Kill up to `count` living crew members along `priority`, triggering 105t swap lock
+/// ONLY on 1->0 transitions of DRIVER or GUNNER, and keeping `state.hp[ti] == crew_alive`.
+fn apply_crew_losses(state: &mut WorldState, ti: usize, count: u8, priority: &[u8]) -> u8 {
+    let mut killed = 0u8;
+    for &bit in priority {
+        if killed >= count {
+            break;
+        }
+        if (state.crew_mask[ti] & bit) != 0 {
+            state.crew_mask[ti] &= !bit;
+            killed += 1;
+            if bit == BIT_DRIVER {
+                state.swap_move_lock_ticks[ti] =
+                    state.swap_move_lock_ticks[ti].max(CREW_SWAP_LOCK_TICKS);
+            } else if bit == BIT_GUNNER {
+                state.swap_gun_lock_ticks[ti] =
+                    state.swap_gun_lock_ticks[ti].max(CREW_SWAP_LOCK_TICKS);
+            }
+        }
+    }
+    state.hp[ti] = state.crew_alive(ti) as i32;
+    killed
+}
+
+/// GUARD_B: Decrement `fpe_charges` IMMEDIATELY on 1st fire start; 2nd fire escalates to burnout;
+/// hitting an already-burning-out tank is a no-op (never extends burnout timer).
+fn trigger_fire(state: &mut WorldState, ti: usize, actor_id: u8) {
+    if state.burnout_ticks[ti] > 0 {
+        return;
+    }
+    if state.fpe_charges[ti] > 0 {
+        state.fpe_charges[ti] -= 1;
+        state.fire_ticks[ti] = FIRE_FPE_TICKS;
+    } else {
+        state.fire_ticks[ti] = 0;
+        state.burnout_ticks[ti] = FIRE_BURNOUT_TICKS;
+    }
+    state.events.push(SimEvent {
+        kind: EventKind::FireStart,
+        tick: state.tick,
+        actor_id,
+        target_id: ti as u8,
+        value: 0,
+    });
+}
+
+fn destroy_tank(
+    state: &mut WorldState,
+    ti: usize,
+    actor_id: u8,
+    shooter_team: usize,
+    cause_event: EventKind,
+) {
+    state.alive[ti] = false;
+    state.hp[ti] = 0;
+    state.fire_ticks[ti] = 0;
+    state.burnout_ticks[ti] = 0;
+    let victim_team = (state.team[ti] & 1) as usize;
+    let other_team = 1 - victim_team;
+    if state.enemy_visible[other_team][ti]
+        || (other_team == shooter_team && state.enemy_known[other_team][ti])
+    {
+        state.enemy_known[other_team][ti] = true;
+        state.enemy_last_x_mm[other_team][ti] = state.x_mm[ti];
+        state.enemy_last_y_mm[other_team][ti] = state.y_mm[ti];
+        state.enemy_memory_age[other_team][ti] = 0;
+        state.enemy_last_alive[other_team][ti] = false;
+    }
+    state.events.push(SimEvent {
+        kind: cause_event,
+        tick: state.tick,
+        actor_id,
+        target_id: ti as u8,
+        value: 0,
+    });
+    state.events.push(SimEvent {
+        kind: EventKind::TankDestroyed,
+        tick: state.tick,
+        actor_id,
+        target_id: ti as u8,
+        value: 0,
+    });
+}
 
 pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction]) {
     state.tick += 1;
     state.events.clear();
     let prev_hp = state.hp;
+    let mut penetrated_this_tick = [false; MAX_TANKS];
     if state.tick == 1 {
         update_detection(state, map);
+    }
+
+    // 0. Tick-start module/swap lock & auto-FPE fire/burnout timers (30 Hz)
+    for i in 0..state.active_tanks {
+        if !state.alive[i] || state.disabled[i] {
+            continue;
+        }
+        state.swap_move_lock_ticks[i] = state.swap_move_lock_ticks[i].saturating_sub(1);
+        state.swap_gun_lock_ticks[i] = state.swap_gun_lock_ticks[i].saturating_sub(1);
+        state.engine_lock_ticks[i] = state.engine_lock_ticks[i].saturating_sub(1);
+        state.breech_lock_ticks[i] = state.breech_lock_ticks[i].saturating_sub(1);
+
+        if state.fire_ticks[i] > 0 {
+            state.fire_ticks[i] -= 1;
+            if state.fire_ticks[i] == 0 {
+                apply_crew_losses(
+                    state,
+                    i,
+                    1,
+                    &[BIT_BOW, BIT_LOADER, BIT_CMDR, BIT_GUNNER, BIT_DRIVER],
+                );
+                if state.crew_alive(i) < 2 {
+                    let other_team = 1 - ((state.team[i] & 1) as usize);
+                    destroy_tank(state, i, i as u8, other_team, EventKind::CrewKo);
+                    continue;
+                }
+            }
+        }
+        if state.burnout_ticks[i] > 0 {
+            state.burnout_ticks[i] -= 1;
+            if state.burnout_ticks[i] == 0 {
+                let other_team = 1 - ((state.team[i] & 1) as usize);
+                destroy_tank(state, i, i as u8, other_team, EventKind::FireBurnout);
+                continue;
+            }
+        }
     }
 
     // 1. Update tanks (movement + wall-sliding + separation + fog-safe turret slew + firing)
@@ -163,7 +292,11 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                         state.y_mm[i],
                         state.turret_brads[i],
                     );
-                    state.reload_ticks[i] = spec.reload_ticks;
+                    state.reload_ticks[i] = if state.loader_ko(i) {
+                        (spec.reload_ticks * 3) / 2
+                    } else {
+                        spec.reload_ticks
+                    };
                     state.ammo[i] = state.ammo[i].saturating_sub(1);
                     state.fired_this_tick[i] = true;
                     state.last_fired_tick[i] = state.tick;
@@ -238,77 +371,109 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             }
 
             let res = resolve_hit(aspec, dspec, hit.sector, impact_ang, dist_m);
-            state.hp[ti] = (state.hp[ti] - res.hp_damage).max(0);
-            state.track_hp[ti] = (state.track_hp[ti] - res.track_damage).max(0);
-            state.gun_hp[ti] = (state.gun_hp[ti] - res.gun_damage).max(0);
-
             let ev_kind = match res.outcome {
                 ShellOutcome::Ricochet => EventKind::Ricochet,
                 ShellOutcome::NonPenetration => EventKind::NonPenetration,
                 ShellOutcome::Penetration => {
-                    if hit.sector != crate::armor::HitSector::Front {
+                    if hit.sector != HitSector::Front {
                         EventKind::FlankHit
                     } else {
                         EventKind::Penetration
                     }
                 }
             };
+            let shooter_team = (p.team & 1) as usize;
+            let victim_team = (state.team[ti] & 1) as usize;
+            let mut crew_lost = 0u8;
+            let mut ammo_detonated = false;
+
+            if res.outcome == ShellOutcome::Penetration {
+                penetrated_this_tick[ti] = true;
+                let excess_pen_mm = (res.pen_x800 / 800) - res.effective_armor_mm;
+                let base_armor = base_armor_for_sector(dspec, hit.sector);
+                let overmatch = (aspec.caliber_mm as i64) >= base_armor * 3;
+
+                match hit.sector {
+                    HitSector::Front => {
+                        let loss = if excess_pen_mm >= 60 || overmatch {
+                            2
+                        } else {
+                            1
+                        };
+                        crew_lost = apply_crew_losses(
+                            state,
+                            ti,
+                            loss,
+                            &[BIT_DRIVER, BIT_BOW, BIT_GUNNER, BIT_LOADER, BIT_CMDR],
+                        );
+                        if excess_pen_mm >= 30 {
+                            state.breech_lock_ticks[ti] =
+                                state.breech_lock_ticks[ti].max(FRONT_MODULE_LOCK_TICKS);
+                        }
+                    }
+                    HitSector::Side => {
+                        let loss = if excess_pen_mm >= 60 { 3 } else { 2 };
+                        crew_lost = apply_crew_losses(
+                            state,
+                            ti,
+                            loss,
+                            &[BIT_GUNNER, BIT_LOADER, BIT_CMDR, BIT_DRIVER, BIT_BOW],
+                        );
+                        let ammo_rack_bps = if state.ammo[ti] > 0 && dspec.ammo_max > 0 {
+                            (SIDE_AMMO_RACK_MAX_BPS * (state.ammo[ti] as u64))
+                                / (dspec.ammo_max as u64)
+                        } else {
+                            0
+                        };
+                        if ammo_rack_bps > 0
+                            && (state.rng.combat.next_u64() % 10_000) < ammo_rack_bps
+                        {
+                            ammo_detonated = true;
+                        }
+                    }
+                    HitSector::Rear => {
+                        state.engine_lock_ticks[ti] =
+                            state.engine_lock_ticks[ti].max(REAR_ENGINE_LOCK_TICKS);
+                        trigger_fire(state, ti, p.owner_id);
+                        if excess_pen_mm >= 50 {
+                            crew_lost = apply_crew_losses(
+                                state,
+                                ti,
+                                1,
+                                &[BIT_LOADER, BIT_CMDR, BIT_BOW, BIT_GUNNER, BIT_DRIVER],
+                            );
+                        }
+                    }
+                }
+            }
+
             state.events.push(SimEvent {
                 kind: ev_kind,
                 tick: state.tick,
                 actor_id: p.owner_id,
                 target_id: ti as u8,
-                value: res.hp_damage,
+                value: crew_lost as i32,
             });
-            let shooter_team = (p.team & 1) as usize;
-            let victim_team = (state.team[ti] & 1) as usize;
-            if shooter_team == victim_team {
+            if shooter_team == victim_team && res.outcome == ShellOutcome::Penetration {
                 state.events.push(SimEvent {
                     kind: EventKind::FriendlyFire,
                     tick: state.tick,
                     actor_id: p.owner_id,
                     target_id: ti as u8,
-                    value: res.hp_damage,
+                    value: crew_lost as i32,
                 });
             }
-            let other_team = 1 - victim_team;
-            if state.hp[ti] <= 0 {
-                state.alive[ti] = false;
-                if state.enemy_visible[other_team][ti]
-                    || (other_team == shooter_team && state.enemy_known[other_team][ti])
-                {
-                    state.enemy_known[other_team][ti] = true;
-                    state.enemy_last_x_mm[other_team][ti] = state.x_mm[ti];
-                    state.enemy_last_y_mm[other_team][ti] = state.y_mm[ti];
-                    state.enemy_memory_age[other_team][ti] = 0;
-                    state.enemy_last_alive[other_team][ti] = false;
-                }
-                state.events.push(SimEvent {
-                    kind: EventKind::TankDestroyed,
-                    tick: state.tick,
-                    actor_id: p.owner_id,
-                    target_id: ti as u8,
-                    value: 0,
-                });
-            } else if state.track_disabled(ti) && state.gun_disabled(ti) {
-                state.disabled[ti] = true;
-                state.hp[ti] = 0;
-                if state.enemy_visible[other_team][ti]
-                    || (other_team == shooter_team && state.enemy_known[other_team][ti])
-                {
-                    state.enemy_known[other_team][ti] = true;
-                    state.enemy_last_x_mm[other_team][ti] = state.x_mm[ti];
-                    state.enemy_last_y_mm[other_team][ti] = state.y_mm[ti];
-                    state.enemy_memory_age[other_team][ti] = 0;
-                    state.enemy_last_disabled[other_team][ti] = true;
-                }
-                state.events.push(SimEvent {
-                    kind: EventKind::ModuleDisabled,
-                    tick: state.tick,
-                    actor_id: p.owner_id,
-                    target_id: ti as u8,
-                    value: 0,
-                });
+
+            if ammo_detonated {
+                destroy_tank(
+                    state,
+                    ti,
+                    p.owner_id,
+                    shooter_team,
+                    EventKind::AmmoRackDetonation,
+                );
+            } else if state.alive[ti] && state.crew_alive(ti) < 2 {
+                destroy_tank(state, ti, p.owner_id, shooter_team, EventKind::CrewKo);
             }
         }
     }
@@ -353,6 +518,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         if dist_anchor >= IDLE_RESET_RADIUS_MM
             || state.fired_this_tick[i]
             || state.hp[i] < prev_hp[i]
+            || penetrated_this_tick[i]
         {
             state.idle_ticks[i] = 0;
             state.idle_anchor_x_mm[i] = state.x_mm[i];
@@ -408,7 +574,10 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                     let dist =
                         distance_mm(state.x_mm[o], state.y_mm[o], state.x_mm[e], state.y_mm[e]);
                     let ospec = spec_for(state.class[o]);
-                    let view_mm = ospec.view_range_mm as i64;
+                    let mut view_mm = ospec.view_range_mm as i64;
+                    if state.cmdr_ko(o) {
+                        view_mm = (view_mm * 85) / 100;
+                    }
                     let recently_fired_reveal = state.fired_this_tick[e]
                         || (state.last_fired_tick[e] > 0
                             && state.tick.saturating_sub(state.last_fired_tick[e]) < 6);

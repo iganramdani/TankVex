@@ -108,7 +108,7 @@ pub fn build_observation(
     out.self_vec[5] = obs_t_sin;
     out.self_vec[6] = t_rel;
     out.self_vec[7] = state.speed_mm_s[tank_id] as f32 / spec.max_speed_mm_s.max(1) as f32;
-    out.self_vec[8] = state.hp[tank_id] as f32 / spec.hp_max.max(1) as f32;
+    out.self_vec[8] = state.hp[tank_id] as f32 / (spec.crew_max as i32).max(1) as f32;
     out.self_vec[9] = state.ammo[tank_id] as f32 / spec.ammo_max.max(1) as f32;
     out.self_vec[10] = state.reload_ticks[tank_id] as f32 / spec.reload_ticks.max(1) as f32;
     out.self_vec[11] = if state.alive[tank_id] { 1.0 } else { 0.0 };
@@ -191,7 +191,7 @@ pub fn build_observation(
         let ispec = spec_for(state.class[i]);
         if (state.team[i] & 1) as usize == my_team {
             allies_total += 1;
-            team_hp_max += ispec.hp_max as i64;
+            team_hp_max += ispec.crew_max as i64;
             if state.alive[i] && !state.disabled[i] {
                 allies_alive += 1;
                 team_hp_cur += state.hp[i] as i64;
@@ -211,7 +211,7 @@ pub fn build_observation(
             tok[2] = dist;
             tok[3] = rot_sign * (lut_cos_q15(state.hull_brads[i]) as f32 / 32_768.0);
             tok[4] = rot_sign * (lut_sin_q15(state.hull_brads[i]) as f32 / 32_768.0);
-            tok[5] = state.hp[i] as f32 / ispec.hp_max.max(1) as f32;
+            tok[5] = state.hp[i] as f32 / (ispec.crew_max as i32).max(1) as f32;
             tok[6] = state.ammo[i] as f32 / ispec.ammo_max.max(1) as f32;
             tok[7] = state.reload_ticks[i] as f32 / ispec.reload_ticks.max(1) as f32;
             tok[8] = if state.alive[i] { 1.0 } else { 0.0 };
@@ -251,7 +251,7 @@ pub fn build_observation(
                 tok[4] = (state.enemy_memory_age[my_team][i] as f32 / 300.0).min(1.0);
                 // Strictly avoid omniscient HP/heading leak when stale (visible == false)
                 tok[5] = if visible {
-                    state.hp[i] as f32 / ispec.hp_max.max(1) as f32
+                    state.hp[i] as f32 / (ispec.crew_max as i32).max(1) as f32
                 } else {
                     0.0
                 };

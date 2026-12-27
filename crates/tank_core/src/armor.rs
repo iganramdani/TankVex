@@ -24,9 +24,6 @@ pub struct HitResolution {
     pub outcome: ShellOutcome,
     pub effective_armor_mm: i64,
     pub pen_x800: i64,
-    pub hp_damage: i32,
-    pub track_damage: i32,
-    pub gun_damage: i32,
 }
 
 #[inline]
@@ -72,9 +69,6 @@ pub fn resolve_hit(
             outcome: ShellOutcome::Ricochet,
             effective_armor_mm: 0,
             pen_x800,
-            hp_damage: 0,
-            track_damage: 0,
-            gun_damage: 0,
         };
     }
 
@@ -82,34 +76,17 @@ pub fn resolve_hit(
         compute_effective_armor_mm(base_armor, defender.slope_pct as i64, impact_angle_brads);
     let penetrated = pen_x800 > eff_armor * 800;
 
-    let track_damage = if sector == HitSector::Side {
-        (attacker.alpha_damage * 50) / 100
-    } else {
-        0
-    };
-
     if penetrated {
-        let gun_damage = if sector == HitSector::Front {
-            (attacker.alpha_damage * 35) / 100
-        } else {
-            0
-        };
         HitResolution {
             outcome: ShellOutcome::Penetration,
             effective_armor_mm: eff_armor,
             pen_x800,
-            hp_damage: attacker.alpha_damage,
-            track_damage,
-            gun_damage,
         }
     } else {
         HitResolution {
             outcome: ShellOutcome::NonPenetration,
             effective_armor_mm: eff_armor,
             pen_x800,
-            hp_damage: 0,
-            track_damage,
-            gun_damage: 0,
         }
     }
 }
@@ -121,5 +98,5 @@ pub fn tank_combat_power(spec: &ClassSpec, hp_remaining: i32, ammo_remaining: u1
         return 0;
     }
     let ammo_num = 4i64 + (ammo_remaining.min(4) as i64);
-    (spec.class_weight_x10 * (hp_remaining as i64) * ammo_num * 1000) / ((spec.hp_max as i64) * 8)
+    (spec.class_weight_x10 * (hp_remaining as i64) * ammo_num * 1000) / ((spec.crew_max as i64) * 8)
 }

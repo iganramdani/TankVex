@@ -15,6 +15,10 @@ pub enum EventKind {
     ModuleDisabled = 7,
     TankDestroyed = 8,
     FriendlyFire = 9,
+    CrewKo = 10,
+    AmmoRackDetonation = 11,
+    FireStart = 12,
+    FireBurnout = 13,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,6 +10,12 @@ use crate::rng::RngStreams;
 pub const MAX_TANKS: usize = 20;
 pub const MAX_PROJECTILES: usize = 64;
 
+pub const BIT_DRIVER: u8 = 1 << 0;
+pub const BIT_GUNNER: u8 = 1 << 1;
+pub const BIT_LOADER: u8 = 1 << 2;
+pub const BIT_CMDR: u8 = 1 << 3;
+pub const BIT_BOW: u8 = 1 << 4;
+
 #[derive(Clone, Debug)]
 pub struct WorldState {
     pub tick: u32,
@@ -30,8 +36,15 @@ pub struct WorldState {
     pub hp: [i32; MAX_TANKS],
     pub ammo: [u16; MAX_TANKS],
     pub reload_ticks: [u16; MAX_TANKS],
-    pub track_hp: [i32; MAX_TANKS],
-    pub gun_hp: [i32; MAX_TANKS],
+    // War Thunder No-HP Crew + Module + Auto-FPE Damage Model (zero-GC SoA)
+    pub crew_mask: [u8; MAX_TANKS],
+    pub fpe_charges: [u8; MAX_TANKS],
+    pub swap_move_lock_ticks: [u16; MAX_TANKS],
+    pub swap_gun_lock_ticks: [u16; MAX_TANKS],
+    pub engine_lock_ticks: [u16; MAX_TANKS],
+    pub breech_lock_ticks: [u16; MAX_TANKS],
+    pub fire_ticks: [u16; MAX_TANKS],
+    pub burnout_ticks: [u16; MAX_TANKS],
     pub idle_ticks: [u16; MAX_TANKS],
     pub idle_anchor_x_mm: [i32; MAX_TANKS],
     pub idle_anchor_y_mm: [i32; MAX_TANKS],
@@ -73,8 +86,14 @@ impl WorldState {
             hp: [0; MAX_TANKS],
             ammo: [0; MAX_TANKS],
             reload_ticks: [0; MAX_TANKS],
-            track_hp: [200; MAX_TANKS],
-            gun_hp: [200; MAX_TANKS],
+            crew_mask: [0; MAX_TANKS],
+            fpe_charges: [1; MAX_TANKS],
+            swap_move_lock_ticks: [0; MAX_TANKS],
+            swap_gun_lock_ticks: [0; MAX_TANKS],
+            engine_lock_ticks: [0; MAX_TANKS],
+            breech_lock_ticks: [0; MAX_TANKS],
+            fire_ticks: [0; MAX_TANKS],
+            burnout_ticks: [0; MAX_TANKS],
             idle_ticks: [0; MAX_TANKS],
             idle_anchor_x_mm: [0; MAX_TANKS],
             idle_anchor_y_mm: [0; MAX_TANKS],
@@ -119,11 +138,21 @@ impl WorldState {
         self.turret_brads[id] = heading_brads;
         self.hull_turn_rem[id] = 0;
         self.turret_turn_rem[id] = 0;
-        self.hp[id] = spec.hp_max;
+        self.hp[id] = spec.crew_max as i32;
         self.ammo[id] = spec.ammo_max;
         self.reload_ticks[id] = 0;
-        self.track_hp[id] = 200;
-        self.gun_hp[id] = 200;
+        self.crew_mask[id] = match spec.crew_max {
+            5 => BIT_DRIVER | BIT_GUNNER | BIT_LOADER | BIT_CMDR | BIT_BOW,
+            4 => BIT_DRIVER | BIT_GUNNER | BIT_LOADER | BIT_CMDR,
+            _ => BIT_DRIVER | BIT_GUNNER | BIT_CMDR,
+        };
+        self.fpe_charges[id] = 1;
+        self.swap_move_lock_ticks[id] = 0;
+        self.swap_gun_lock_ticks[id] = 0;
+        self.engine_lock_ticks[id] = 0;
+        self.breech_lock_ticks[id] = 0;
+        self.fire_ticks[id] = 0;
+        self.burnout_ticks[id] = 0;
         self.idle_ticks[id] = 0;
         self.idle_anchor_x_mm[id] = x_mm;
         self.idle_anchor_y_mm[id] = y_mm;
@@ -139,13 +168,38 @@ impl WorldState {
     }
 
     #[inline]
+    pub fn crew_alive(&self, id: usize) -> u8 {
+        self.crew_mask[id].count_ones() as u8
+    }
+
+    /// GUARD_A: On Light/Arty (crew_max == 3), Commander doubles as Loader.
+    #[inline]
+    pub fn loader_ko(&self, id: usize) -> bool {
+        let spec = spec_for(self.class[id]);
+        let mask = self.crew_mask[id];
+        (spec.crew_max >= 4 && (mask & BIT_LOADER) == 0)
+            || (spec.crew_max == 3 && (mask & BIT_CMDR) == 0)
+    }
+
+    #[inline]
+    pub fn cmdr_ko(&self, id: usize) -> bool {
+        (self.crew_mask[id] & BIT_CMDR) == 0
+    }
+
+    #[inline]
     pub fn track_disabled(&self, id: usize) -> bool {
-        self.track_hp[id] <= 0
+        self.engine_lock_ticks[id] > 0
+            || self.swap_move_lock_ticks[id] > 0
+            || self.fire_ticks[id] > 0
+            || self.burnout_ticks[id] > 0
     }
 
     #[inline]
     pub fn gun_disabled(&self, id: usize) -> bool {
-        self.gun_hp[id] <= 0
+        self.breech_lock_ticks[id] > 0
+            || self.swap_gun_lock_ticks[id] > 0
+            || self.fire_ticks[id] > 0
+            || self.burnout_ticks[id] > 0
     }
 
     /// Canonical FNV-1a 64-bit state hash across all authoritative state & RNG streams.
@@ -170,8 +224,14 @@ impl WorldState {
             h.write_i32(self.hp[i]);
             h.write_u16(self.ammo[i]);
             h.write_u16(self.reload_ticks[i]);
-            h.write_i32(self.track_hp[i]);
-            h.write_i32(self.gun_hp[i]);
+            h.write_u8(self.crew_mask[i]);
+            h.write_u8(self.fpe_charges[i]);
+            h.write_u16(self.swap_move_lock_ticks[i]);
+            h.write_u16(self.swap_gun_lock_ticks[i]);
+            h.write_u16(self.engine_lock_ticks[i]);
+            h.write_u16(self.breech_lock_ticks[i]);
+            h.write_u16(self.fire_ticks[i]);
+            h.write_u16(self.burnout_ticks[i]);
             h.write_u16(self.idle_ticks[i]);
             h.write_i32(self.idle_anchor_x_mm[i]);
             h.write_i32(self.idle_anchor_y_mm[i]);

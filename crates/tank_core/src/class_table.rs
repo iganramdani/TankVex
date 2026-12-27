@@ -14,7 +14,7 @@ pub enum TankClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClassSpec {
     pub class: TankClass,
-    pub hp_max: i32,
+    pub crew_max: u8,
     pub armor_front_mm: i32,
     pub armor_side_mm: i32,
     pub armor_rear_mm: i32,
@@ -43,7 +43,7 @@ pub const CLASS_SPECS: [ClassSpec; 4] = [
     // Light [v0.1]
     ClassSpec {
         class: TankClass::Light,
-        hp_max: 650,
+        crew_max: 3,
         armor_front_mm: 60,
         armor_side_mm: 35,
         armor_rear_mm: 25,
@@ -68,7 +68,7 @@ pub const CLASS_SPECS: [ClassSpec; 4] = [
     // Medium [v0.1]
     ClassSpec {
         class: TankClass::Medium,
-        hp_max: 900,
+        crew_max: 4,
         armor_front_mm: 100,
         armor_side_mm: 55,
         armor_rear_mm: 40,
@@ -93,7 +93,7 @@ pub const CLASS_SPECS: [ClassSpec; 4] = [
     // Heavy [v0.1]
     ClassSpec {
         class: TankClass::Heavy,
-        hp_max: 1_300,
+        crew_max: 5,
         armor_front_mm: 160,
         armor_side_mm: 80,
         armor_rear_mm: 55,
@@ -118,7 +118,7 @@ pub const CLASS_SPECS: [ClassSpec; 4] = [
     // Artillery [M5 deferred — stats reserved for schema stability]
     ClassSpec {
         class: TankClass::Artillery,
-        hp_max: 600,
+        crew_max: 3,
         armor_front_mm: 45,
         armor_side_mm: 30,
         armor_rear_mm: 25,
@@ -152,7 +152,7 @@ pub fn class_table_hash() -> u64 {
     h.write_u32(CLASS_TABLE_VERSION);
     for s in &CLASS_SPECS {
         h.write_u8(s.class as u8);
-        h.write_i32(s.hp_max);
+        h.write_u8(s.crew_max);
         h.write_i32(s.armor_front_mm);
         h.write_i32(s.armor_side_mm);
         h.write_i32(s.armor_rear_mm);
