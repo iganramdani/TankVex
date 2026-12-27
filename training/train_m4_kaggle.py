@@ -555,10 +555,12 @@ class LeagueLitePool:
         if won:
             self.pool_wins += 1
 
-    def maybe_add_snapshot(self, actor: TankActorNet) -> Tuple[bool, float]:
+    def maybe_add_snapshot(self, actor: TankActorNet, min_games: int = 4) -> Tuple[bool, float]:
         wr = self.pool_wins / max(1, self.pool_games)
+        if self.pool_games < min_games:
+            return False, wr
         added = False
-        if self.pool_games > 0 and wr >= self.snapshot_wr_gate:
+        if wr >= self.snapshot_wr_gate:
             self.add_snapshot(actor)
             added = True
         self.pool_wins = 0
@@ -1096,11 +1098,18 @@ def train_m4(args: argparse.Namespace) -> None:
                             won_pool = int(infos[ei].get("winner", -1)) == int(env_teams[ei])
                             league.record_pool_episode(won=won_pool)
                             league.env_snap_idx[ei] = league.sample_snapshot_idx(rng)
-                        if pfsp is not None:
+                        is_rulebot_env = (league is None) or (league.roles[ei] == "rulebot")
+                        if pfsp is not None and is_rulebot_env:
                             won = int(infos[ei].get("winner", -1)) == int(env_teams[ei])
                             pfsp.record_episode(env_personalities[ei], won=won)
-                            env_personalities[ei] = pfsp.sample_next(env_personalities, ei, rng)
-                        else:
+                            rb_indices = [
+                                idx for idx in range(cfg.num_envs)
+                                if (league is None) or (league.roles[idx] == "rulebot")
+                            ]
+                            rb_personalities = [env_personalities[idx] for idx in rb_indices]
+                            rb_local_pos = rb_indices.index(ei)
+                            env_personalities[ei] = pfsp.sample_next(rb_personalities, rb_local_pos, rng)
+                        elif is_rulebot_env:
                             env_personalities[ei] = int(rng.integers(1, 5))
                         comp_mode = HET_2V2_COMPS[int(rng.integers(0, len(HET_2V2_COMPS)))][0]
                         new_seed = int(rng.integers(1, 2**31 - 1))
@@ -1185,7 +1194,7 @@ def train_m4(args: argparse.Namespace) -> None:
                         {
                             "seed": lseed,
                             "map_id": si % 3,
-                            "comp_mode": si % 3,
+                            "comp_mode": HET_2V2_COMPS[si % len(HET_2V2_COMPS)][0],
                             "actor_team": side,
                             "opponent_personality": 1,
                             "p_name": "Neural",
