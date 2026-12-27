@@ -26,6 +26,7 @@ pub const TANK_MAX_MATCH_TICKS: u32 = 14_400;
 pub const TANK_CRITIC_TOKEN_DIM: usize = 20;
 pub const TANK_ACTION_DIM: usize = 4;
 pub const TANK_ACTION_MASK_DIM: usize = 26;
+pub const TANK_EVENT_KIND_COUNT: usize = 14;
 
 pub const TANK_OK: i32 = 0;
 pub const TANK_ERR_NULL_PTR: i32 = -1;
@@ -117,6 +118,7 @@ pub struct TankEnvHandle {
     win_awarded: bool,
     obs_scratch: TankObservation,
     actions_scratch: [TankAction; MAX_TANKS],
+    event_counts: [u32; TANK_EVENT_KIND_COUNT],
 }
 
 fn fire_reason_to_u8(r: FireMaskReason) -> u8 {
@@ -488,6 +490,7 @@ pub unsafe extern "C" fn tank_env_create(map_id: u32, out_handle: *mut *mut Tank
             win_awarded: false,
             obs_scratch: TankObservation::default(),
             actions_scratch: [TankAction::default(); MAX_TANKS],
+            event_counts: [0; TANK_EVENT_KIND_COUNT],
         });
         *out_handle = Box::into_raw(handle);
         TANK_OK
@@ -545,6 +548,7 @@ pub unsafe extern "C" fn tank_env_reset(
         env.ff_weight = ff_weight.clamp(0.0, 1.0);
         env.team_ff_acc = [0.0, 0.0];
         env.win_awarded = false;
+        env.event_counts = [0; TANK_EVENT_KIND_COUNT];
 
         let mut state = WorldState::new(seed);
         env.maps[env.active_map_idx].spawn_teams(&mut state, n_per_team as usize, |i| {
@@ -636,6 +640,10 @@ pub unsafe extern "C" fn tank_env_step(
                 let map = &env.maps[env.active_map_idx];
                 step_world(&mut env.state, map, &env.actions_scratch[..active]);
                 for ev in env.state.events.as_slice() {
+                    let ek = ev.kind as usize;
+                    if ek < TANK_EVENT_KIND_COUNT {
+                        env.event_counts[ek] = env.event_counts[ek].saturating_add(1);
+                    }
                     if ev.kind == EventKind::FriendlyFire {
                         let aid = ev.actor_id as usize;
                         if aid < active {
@@ -773,6 +781,31 @@ pub unsafe extern "C" fn tank_env_state_hash(
         }
         let env = &*handle;
         *out_hash = env.state.state_hash();
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Reads cumulative per-episode `EventKind` counters (`0..14`) into `out_counts`.
+///
+/// # Safety
+/// `handle` and `out_counts` must be valid pointers with `out_len >= TANK_EVENT_KIND_COUNT`.
+#[no_mangle]
+pub unsafe extern "C" fn tank_env_get_event_counts(
+    handle: *const TankEnvHandle,
+    out_counts: *mut u32,
+    out_len: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_counts.is_null() {
+            return TANK_ERR_NULL_PTR;
+        }
+        if out_len < TANK_EVENT_KIND_COUNT {
+            return TANK_ERR_BUFFER_TOO_SMALL;
+        }
+        let env = &*handle;
+        let dst = slice::from_raw_parts_mut(out_counts, TANK_EVENT_KIND_COUNT);
+        dst.copy_from_slice(&env.event_counts);
         TANK_OK
     }))
     .unwrap_or(TANK_ERR_PANIC)

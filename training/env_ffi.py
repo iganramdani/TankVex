@@ -18,6 +18,23 @@ import numpy as np
 
 EXPECTED_ABI_VERSION = 1
 EXPECTED_OBS_SCHEMA_VERSION = 13
+TANK_EVENT_KIND_COUNT = 14
+EVENT_KIND_NAMES = (
+    "none",
+    "dust_cosmetic",
+    "first_contact",
+    "ricochet",
+    "non_penetration",
+    "penetration",
+    "flank_hit",
+    "module_disabled",
+    "tank_destroyed",
+    "friendly_fire",
+    "crew_ko",
+    "ammo_rack",
+    "fire_start",
+    "fire_burnout",
+)
 
 TANK_OK = 0
 TANK_ERR_NULL_PTR = -1
@@ -206,6 +223,12 @@ def _load_cdylib(lib_path: Optional[Path] = None) -> Tuple[ctypes.CDLL, TankAbiL
 
     lib.tank_env_state_hash.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
     lib.tank_env_state_hash.restype = ctypes.c_int32
+    lib.tank_env_get_event_counts.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+    ]
+    lib.tank_env_get_event_counts.restype = ctypes.c_int32
 
     layout = TankAbiLayout()
     rc = lib.tank_ffi_get_layout(ctypes.byref(layout))
@@ -399,6 +422,17 @@ class TankVexEnv:
         if rc != TANK_OK:
             raise RuntimeError(f"tank_env_rule_bot_actions failed with error code {rc}")
         return self._rule_actions
+
+    def get_event_counts(self) -> Dict[str, int]:
+        buf = np.zeros(TANK_EVENT_KIND_COUNT, dtype=np.uint32)
+        rc = self._lib.tank_env_get_event_counts(
+            self._handle,
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            ctypes.c_size_t(buf.size),
+        )
+        if rc != TANK_OK:
+            raise RuntimeError(f"tank_env_get_event_counts failed with error code {rc}")
+        return {name: int(buf[i]) for i, name in enumerate(EVENT_KIND_NAMES)}
 
     def state_hash(self) -> int:
         out = ctypes.c_uint64(0)

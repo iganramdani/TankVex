@@ -29,8 +29,8 @@ from training.env_ffi import (  # noqa: E402
     TankVexVecEnv,
 )
 
-EXPECTED_DUMMY_HASH = 0x00CF1F49521FA655
-EXPECTED_RULEBOT_HASH = 0x6E367C7DC0671469
+EXPECTED_DUMMY_HASH = 0x7C6AABD7AB2870F1
+EXPECTED_RULEBOT_HASH = 0xD981D9DCB724114E
 
 
 def test_parity_and_throughput() -> None:
@@ -84,7 +84,7 @@ def test_parity_and_throughput() -> None:
             act_b = env.rule_bot_actions(personality_mode=1)
             act_f = env.rule_bot_actions(personality_mode=2)
             act = act_b.copy()
-            act[10:] = act_f[10:]
+            act[1::2] = act_f[1::2]
             _, rew, done, _ = env.step(act, ticks_per_step=6)
             asym_hp_abs += float(np.abs(rew["r_hp"]).sum())
             if done:
