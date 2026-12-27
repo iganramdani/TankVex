@@ -534,7 +534,11 @@ class LeagueLitePool:
         self.snapshot_wr_gate = float(snapshot_wr_gate)
         self.max_snapshots = int(max_snapshots)
         self.device = device
+        self.pfsp_alpha = 0.15
+        self.pfsp_power = 2.0
+        self.pfsp_eps = 0.05
         self.snapshots: List[TankActorNet] = []
+        self.snap_ema_wr: List[float] = []
         self.add_snapshot(initial_actor)
         self.env_snap_idx: List[int] = [0] * num_envs
         self.pool_wins = 0
@@ -547,29 +551,42 @@ class LeagueLitePool:
         for p in snap.parameters():
             p.requires_grad_(False)
         self.snapshots.append(snap)
+        self.snap_ema_wr.append(0.5)
         if len(self.snapshots) > self.max_snapshots:
             # Always keep snapshot[0] (initial u00200 anchor), evict oldest intermediate
             self.snapshots.pop(1)
+            self.snap_ema_wr.pop(1)
 
-    def record_pool_episode(self, won: bool) -> None:
+    def record_pool_episode(self, won: bool, snap_idx: Optional[int] = None) -> None:
         self.pool_games += 1
         if won:
             self.pool_wins += 1
+        if snap_idx is not None and 0 <= snap_idx < len(self.snap_ema_wr):
+            a = self.pfsp_alpha
+            self.snap_ema_wr[snap_idx] = (1.0 - a) * self.snap_ema_wr[snap_idx] + a * (1.0 if won else 0.0)
 
-    def maybe_add_snapshot(self, actor: TankActorNet, min_games: int = 4) -> Tuple[bool, float]:
+    def maybe_add_snapshot(self, actor: TankActorNet, min_games: int = 4, promoted: bool = False) -> Tuple[bool, float]:
         wr = self.pool_wins / max(1, self.pool_games)
-        if self.pool_games < min_games:
-            return False, wr
         added = False
-        if wr >= self.snapshot_wr_gate:
+        if self.pool_games >= min_games:
+            if wr >= self.snapshot_wr_gate or promoted:
+                self.add_snapshot(actor)
+                added = True
+            self.pool_wins = 0
+            self.pool_games = 0
+        elif promoted:
+            # Enqueue promoted gauntlet champions even if < min_games finished in window
             self.add_snapshot(actor)
             added = True
-        self.pool_wins = 0
-        self.pool_games = 0
         return added, wr
 
     def sample_snapshot_idx(self, rng: np.random.Generator) -> int:
-        return int(rng.integers(0, len(self.snapshots)))
+        n = len(self.snapshots)
+        if n <= 1:
+            return 0
+        w = np.array([(1.0 - float(ema)) ** self.pfsp_power + self.pfsp_eps for ema in self.snap_ema_wr], dtype=np.float64)
+        p = w / np.sum(w)
+        return int(rng.choice(n, p=p))
 
 
 def check_midrun_pruner_gate(
@@ -713,6 +730,7 @@ def train_m4(args: argparse.Namespace) -> None:
         rollout_steps=args.rollout_steps,
         n_per_team=args.n_per_team,
         gamma=args.gamma,
+        clip_eps=args.clip_eps,
         value_clip_eps=args.value_clip_eps,
         ppo_epochs=args.ppo_epochs,
         num_minibatches=args.num_minibatches,
@@ -734,6 +752,7 @@ def train_m4(args: argparse.Namespace) -> None:
         kl_bc_decay_end_update=args.kl_bc_decay_end_update,
         critic_ortho_init=args.critic_ortho_init,
         grad_accum_full_batch=args.grad_accum_full_batch,
+        normalize_advantages=not bool(args.no_adv_norm),
     )
 
     actor = TankActorNet(hidden_dim=cfg.hidden_dim)
@@ -922,13 +941,21 @@ def train_m4(args: argparse.Namespace) -> None:
             (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
         )
         league_init_actor = trainer.actor
+        extra_init_actors: List[TankActorNet] = []
         if args.league_lite and args.league_init_snapshot is not None:
-            snap_ckpt = torch.load(args.league_init_snapshot, map_location=device, weights_only=False)
-            snap_state = snap_ckpt["actor"] if isinstance(snap_ckpt, dict) and "actor" in snap_ckpt else snap_ckpt
-            league_init_actor = copy.deepcopy(trainer.actor).to(device)
-            league_init_actor.load_state_dict(snap_state)
-            league_init_actor.eval()
-            print(f"[M4_LEAGUE] Permanent snapshot[0] loaded from {args.league_init_snapshot}", flush=True)
+            snap_paths = [p.strip() for p in str(args.league_init_snapshot).split(",") if p.strip()]
+            for si_idx, sp in enumerate(snap_paths):
+                snap_ckpt = torch.load(sp, map_location=device, weights_only=False)
+                snap_state = snap_ckpt["actor"] if isinstance(snap_ckpt, dict) and "actor" in snap_ckpt else snap_ckpt
+                s_actor = copy.deepcopy(trainer.actor).to(device)
+                s_actor.load_state_dict(snap_state)
+                s_actor.eval()
+                if si_idx == 0:
+                    league_init_actor = s_actor
+                    print(f"[M4_LEAGUE] Permanent snapshot[0] loaded from {sp}", flush=True)
+                else:
+                    extra_init_actors.append(s_actor)
+                    print(f"[M4_LEAGUE] Seeded snapshot[{si_idx}] loaded from {sp}", flush=True)
 
         league = (
             LeagueLitePool(
@@ -943,6 +970,11 @@ def train_m4(args: argparse.Namespace) -> None:
             if args.league_lite
             else None
         )
+        if league is not None and extra_init_actors:
+            for ea in extra_init_actors:
+                league.add_snapshot(ea)
+            for ei in range(cfg.num_envs):
+                league.env_snap_idx[ei] = ei % len(league.snapshots)
 
         t_start = time.perf_counter()
         ep_stuck_pen_acc = np.zeros(cfg.num_envs, dtype=np.float32)
@@ -967,74 +999,131 @@ def train_m4(args: argparse.Namespace) -> None:
 
                 h_in_np = h_state.detach().cpu().numpy()
 
-                with torch.no_grad():
+                # Identify neural opponent envs upfront to fuse self-play into main actor
+                # forward pass and batch frozen snapshots per unique model (eliminates per-env GPU syncs).
+                self_opp_envs: List[int] = []
+                frozen_groups: Dict[int, List[int]] = {}
+                if league is not None:
+                    for ei in range(cfg.num_envs):
+                        role = league.roles[ei]
+                        if role == "self":
+                            self_opp_envs.append(ei)
+                        elif role == "frozen":
+                            si = int(league.env_snap_idx[ei])
+                            frozen_groups.setdefault(si, []).append(ei)
+
+                with torch.inference_mode():
                     b_agents = cfg.num_envs * cfg.n_per_team
-                    flat_obs = {
-                        "self_vec": torch.as_tensor(s_vec, device=device).reshape(b_agents, -1),
-                        "terrain": torch.as_tensor(ter, device=device).reshape(b_agents, -1),
-                        "ally_tokens": torch.as_tensor(a_tok, device=device).reshape(
-                            b_agents, a_tok.shape[2], a_tok.shape[3]
-                        ),
-                        "ally_mask": torch.as_tensor(a_msk, device=device).reshape(b_agents, -1),
-                        "enemy_tokens": torch.as_tensor(e_tok, device=device).reshape(
-                            b_agents, e_tok.shape[2], e_tok.shape[3]
-                        ),
-                        "enemy_mask": torch.as_tensor(e_msk, device=device).reshape(b_agents, -1),
-                        "global_vec": torch.as_tensor(g_vec, device=device).reshape(b_agents, -1),
-                        "action_masks": torch.as_tensor(act_msk, device=device).reshape(
-                            b_agents, -1
-                        ),
-                    }
-                    h_flat = h_state.reshape(b_agents, cfg.hidden_dim)
-                    act_t, logp_t, _, h_next = sample_masked_actions(
-                        trainer.actor, flat_obs, h_flat, deterministic=False
-                    )
+                    if self_opp_envs:
+                        se_idx = np.asarray(self_opp_envs, dtype=np.int64)
+                        se_sub = {k: v[se_idx] for k, v in obs.items()}
+                        ss_v, ster, sa_t, sa_m, se_t, se_m, sg_v, sact_m = slice_team_obs(
+                            se_sub, opp_slots[se_idx]
+                        )
+                        n_self_agents = len(self_opp_envs) * cfg.n_per_team
+                        b_tot = b_agents + n_self_agents
+                        flat_obs = {
+                            "self_vec": torch.as_tensor(np.concatenate([s_vec, ss_v], axis=0), device=device).reshape(b_tot, -1),
+                            "terrain": torch.as_tensor(np.concatenate([ter, ster], axis=0), device=device).reshape(b_tot, -1),
+                            "ally_tokens": torch.as_tensor(np.concatenate([a_tok, sa_t], axis=0), device=device).reshape(b_tot, a_tok.shape[2], a_tok.shape[3]),
+                            "ally_mask": torch.as_tensor(np.concatenate([a_msk, sa_m], axis=0), device=device).reshape(b_tot, -1),
+                            "enemy_tokens": torch.as_tensor(np.concatenate([e_tok, se_t], axis=0), device=device).reshape(b_tot, e_tok.shape[2], e_tok.shape[3]),
+                            "enemy_mask": torch.as_tensor(np.concatenate([e_msk, se_m], axis=0), device=device).reshape(b_tot, -1),
+                            "global_vec": torch.as_tensor(np.concatenate([g_vec, sg_v], axis=0), device=device).reshape(b_tot, -1),
+                            "action_masks": torch.as_tensor(np.concatenate([act_msk, sact_m], axis=0), device=device).reshape(b_tot, -1),
+                        }
+                        se_t_idx = torch.as_tensor(se_idx, dtype=torch.long, device=device)
+                        h_flat = torch.cat(
+                            [h_state.reshape(b_agents, cfg.hidden_dim), opp_h_state.index_select(0, se_t_idx).reshape(n_self_agents, cfg.hidden_dim)],
+                            dim=0,
+                        )
+                        act_all_t, logp_all_t, _, h_all_next = sample_masked_actions(
+                            trainer.actor, flat_obs, h_flat, deterministic=False
+                        )
+                        act_t = act_all_t[:b_agents]
+                        logp_t = logp_all_t[:b_agents]
+                        h_next = h_all_next[:b_agents]
+                        self_opp_act_np = act_all_t[b_agents:].cpu().numpy().reshape(len(self_opp_envs), cfg.n_per_team, 4).astype(np.uint8)
+                        opp_h_state.index_copy_(0, se_t_idx, h_all_next[b_agents:].reshape(len(self_opp_envs), cfg.n_per_team, cfg.hidden_dim).clone())
+                    else:
+                        flat_obs = {
+                            "self_vec": torch.as_tensor(s_vec, device=device).reshape(b_agents, -1),
+                            "terrain": torch.as_tensor(ter, device=device).reshape(b_agents, -1),
+                            "ally_tokens": torch.as_tensor(a_tok, device=device).reshape(
+                                b_agents, a_tok.shape[2], a_tok.shape[3]
+                            ),
+                            "ally_mask": torch.as_tensor(a_msk, device=device).reshape(b_agents, -1),
+                            "enemy_tokens": torch.as_tensor(e_tok, device=device).reshape(
+                                b_agents, e_tok.shape[2], e_tok.shape[3]
+                            ),
+                            "enemy_mask": torch.as_tensor(e_msk, device=device).reshape(b_agents, -1),
+                            "global_vec": torch.as_tensor(g_vec, device=device).reshape(b_agents, -1),
+                            "action_masks": torch.as_tensor(act_msk, device=device).reshape(
+                                b_agents, -1
+                            ),
+                        }
+                        h_flat = h_state.reshape(b_agents, cfg.hidden_dim)
+                        act_t, logp_t, _, h_next = sample_masked_actions(
+                            trainer.actor, flat_obs, h_flat, deterministic=False
+                        )
+                        self_opp_act_np = None
+
                     val_t = trainer.critic(
                         torch.as_tensor(c_tok, device=device),
                         torch.as_tensor(c_msk, device=device),
                         torch.as_tensor(c_glb, device=device),
                     ).squeeze(-1)
 
+                    frozen_opp_acts: Dict[int, np.ndarray] = {}
+                    if frozen_groups and league is not None:
+                        for si, e_list in frozen_groups.items():
+                            fe_idx = np.asarray(e_list, dtype=np.int64)
+                            fe_sub = {k: v[fe_idx] for k, v in obs.items()}
+                            fs_v, fter, fa_t, fa_m, fe_t, fe_m, fg_v, fact_m = slice_team_obs(
+                                fe_sub, opp_slots[fe_idx]
+                            )
+                            bf = len(e_list) * cfg.n_per_team
+                            f_obs = {
+                                "self_vec": torch.as_tensor(fs_v, device=device).reshape(bf, -1),
+                                "terrain": torch.as_tensor(fter, device=device).reshape(bf, -1),
+                                "ally_tokens": torch.as_tensor(fa_t, device=device).reshape(bf, fa_t.shape[2], fa_t.shape[3]),
+                                "ally_mask": torch.as_tensor(fa_m, device=device).reshape(bf, -1),
+                                "enemy_tokens": torch.as_tensor(fe_t, device=device).reshape(bf, fe_t.shape[2], fe_t.shape[3]),
+                                "enemy_mask": torch.as_tensor(fe_m, device=device).reshape(bf, -1),
+                                "global_vec": torch.as_tensor(fg_v, device=device).reshape(bf, -1),
+                                "action_masks": torch.as_tensor(fact_m, device=device).reshape(bf, -1),
+                            }
+                            fe_t_idx = torch.as_tensor(fe_idx, dtype=torch.long, device=device)
+                            f_h_in = opp_h_state.index_select(0, fe_t_idx).reshape(bf, cfg.hidden_dim)
+                            f_act_t, _, _, f_h_next = sample_masked_actions(
+                                league.snapshots[si], f_obs, f_h_in, deterministic=False
+                            )
+                            opp_h_state.index_copy_(0, fe_t_idx, f_h_next.reshape(len(e_list), cfg.n_per_team, cfg.hidden_dim).clone())
+                            f_act_np = f_act_t.cpu().numpy().reshape(len(e_list), cfg.n_per_team, 4).astype(np.uint8)
+                            for pos, ei in enumerate(e_list):
+                                frozen_opp_acts[ei] = f_act_np[pos]
+
                 act_np = act_t.cpu().numpy().reshape(cfg.num_envs, cfg.n_per_team, 4)
                 logp_np = logp_t.cpu().numpy().reshape(cfg.num_envs, cfg.n_per_team)
                 val_np = val_t.cpu().numpy()
-                h_state = h_next.reshape(cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
+                h_state = h_next.reshape(cfg.num_envs, cfg.n_per_team, cfg.hidden_dim).clone()
 
-                # Fill opponent slots via League-Lite (frozen/self neural + RuleBot anchor) or rotating RuleBot
+                # Assemble full actions (RuleBot for rulebot envs, pre-batched neural acts for self/frozen)
                 full_actions = np.zeros((cfg.num_envs, 20, 4), dtype=np.uint8)
                 if league is not None:
-                    os_v, oter, oa_t, oa_m, oe_t, oe_m, og_v, oact_m = slice_team_obs(obs, opp_slots)
-                    with torch.no_grad():
-                        for ei, env in enumerate(vec.envs):
-                            role = league.roles[ei]
-                            if role == "rulebot":
-                                full_actions[ei] = env.rule_bot_actions(
-                                    personality_mode=env_personalities[ei]
-                                )
-                            else:
-                                opp_actor = (
-                                    trainer.actor
-                                    if role == "self"
-                                    else league.snapshots[league.env_snap_idx[ei]]
-                                )
-                                opp_obs_ei = {
-                                    "self_vec": torch.as_tensor(os_v[ei], device=device),
-                                    "terrain": torch.as_tensor(oter[ei], device=device),
-                                    "ally_tokens": torch.as_tensor(oa_t[ei], device=device),
-                                    "ally_mask": torch.as_tensor(oa_m[ei], device=device),
-                                    "enemy_tokens": torch.as_tensor(oe_t[ei], device=device),
-                                    "enemy_mask": torch.as_tensor(oe_m[ei], device=device),
-                                    "global_vec": torch.as_tensor(og_v[ei], device=device),
-                                    "action_masks": torch.as_tensor(oact_m[ei], device=device),
-                                }
-                                opp_act_t, _, _, opp_h_next = sample_masked_actions(
-                                    opp_actor, opp_obs_ei, opp_h_state[ei], deterministic=False
-                                )
-                                opp_h_state[ei] = opp_h_next
-                                full_actions[ei, opp_slots[ei]] = (
-                                    opp_act_t.cpu().numpy().astype(np.uint8)
-                                )
-                            full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
+                    self_pos = {ei: idx for idx, ei in enumerate(self_opp_envs)}
+                    for ei, env in enumerate(vec.envs):
+                        role = league.roles[ei]
+                        if role == "rulebot":
+                            full_actions[ei] = env.rule_bot_actions(
+                                personality_mode=env_personalities[ei]
+                            )
+                        elif role == "self":
+                            assert self_opp_act_np is not None
+                            full_actions[ei, opp_slots[ei]] = self_opp_act_np[self_pos[ei]]
+                        else:
+                            full_actions[ei, opp_slots[ei]] = frozen_opp_acts[ei]
+                        full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
                 else:
                     for ei, env in enumerate(vec.envs):
                         rb = env.rule_bot_actions(personality_mode=env_personalities[ei])
@@ -1050,15 +1139,19 @@ def train_m4(args: argparse.Namespace) -> None:
                         if dones[ei] and infos[ei]["done"] == 2 and infos[ei]["winner"] == 2:
                             r_win_train[ei] -= cfg.draw_penalty
 
-                # v3.6: Training-only active-stuck penalty (Python-only, averaged over alive controlled agents, capped per episode)
-                next_s_vec = slice_team_obs(next_obs, my_slots)[0]
-                r_stuck, cap_hit = compute_active_stuck_penalty(
-                    next_self_vec=next_s_vec,
-                    move_dirs=act_np[:, :, 0],
-                    ep_acc=ep_stuck_pen_acc,
-                    weight=args.stuck_penalty_weight,
-                    cap=args.stuck_penalty_cap,
-                )
+                # v3.6: Training-only active-stuck penalty (skip full obs slicing when disabled)
+                if args.stuck_penalty_weight > 0.0:
+                    next_s_vec = next_obs["self_vec"][env_idx_1d[:, None], my_slots]
+                    r_stuck, cap_hit = compute_active_stuck_penalty(
+                        next_self_vec=next_s_vec,
+                        move_dirs=act_np[:, :, 0],
+                        ep_acc=ep_stuck_pen_acc,
+                        weight=args.stuck_penalty_weight,
+                        cap=args.stuck_penalty_cap,
+                    )
+                else:
+                    r_stuck = np.zeros(cfg.num_envs, dtype=np.float32)
+                    cap_hit = np.zeros(cfg.num_envs, dtype=bool)
                 r_stuck_sum += float(np.sum(r_stuck))
                 r_stuck_count += int(r_stuck.size)
                 r_stuck_trig_count += int(np.sum(r_stuck < 0.0))
@@ -1098,7 +1191,7 @@ def train_m4(args: argparse.Namespace) -> None:
                         opp_h_state[ei].zero_()
                         if league is not None and league.roles[ei] == "frozen":
                             won_pool = int(infos[ei].get("winner", -1)) == int(env_teams[ei])
-                            league.record_pool_episode(won=won_pool)
+                            league.record_pool_episode(won=won_pool, snap_idx=league.env_snap_idx[ei])
                             league.env_snap_idx[ei] = league.sample_snapshot_idx(rng)
                         is_rulebot_env = (league is None) or (league.roles[ei] == "rulebot")
                         if pfsp is not None and is_rulebot_env:
@@ -1192,7 +1285,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 rec_u: Dict[str, Any] = {
                     "step": int(stats["update_step"]),
                     "ckpt_id": manifest_u.parent.name,
-                    "weights_path": str(manifest_u.parent / "weights.pt"),
+                    "weights_path": str(manifest_u.parent / "checkpoint.pt"),
                     "agg_wr": float(metrics_u["aggregate_win_rate"]),
                     "worst_p": float(gate_u["worst_personality_win_rate"]),
                     "mirror_draw": 0.0,
@@ -1200,7 +1293,7 @@ def train_m4(args: argparse.Namespace) -> None:
                     "vs_u200_draw": 0.0,
                 }
                 if league is not None:
-                    added_snap, pool_wr = league.maybe_add_snapshot(trainer.actor)
+                    added_snap, pool_wr = league.maybe_add_snapshot(trainer.actor, promoted=bool(gate_u.get('promoted', False)))
                     from training.eval_gauntlet import _run_batched_matches
                     l_specs = [
                         {
@@ -1280,6 +1373,7 @@ def train_m4(args: argparse.Namespace) -> None:
             for rec in top_cands:
                 w_path = Path(rec["weights_path"])
                 if not w_path.is_file():
+                    print(f"SCREEN_2SIDE_SKIP missing={w_path}", flush=True)
                     continue
                 sd = torch.load(str(w_path), map_location=device, weights_only=False)
                 cand_actor = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
@@ -1341,6 +1435,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 )
     finally:
         vec.close()
+
 
 
 def rank_screen_candidates(
@@ -1421,6 +1516,10 @@ def run_batched_two_sided_screen(
         h_o = torch.zeros((n_envs, n_per_team, h_dim), dtype=torch.float32, device=device)
         done_mask = np.zeros(n_envs, dtype=bool)
         results: List[Optional[Dict[str, Any]]] = [None] * n_envs
+        ep_shots = np.zeros(n_envs, dtype=np.int64)
+        ep_kills = np.zeros(n_envs, dtype=np.int64)
+        ep_ff = np.zeros(n_envs, dtype=np.int64)
+        is_mirror = opp_actor is None
 
         while not bool(done_mask.all()):
             active = np.flatnonzero(~done_mask)
@@ -1430,7 +1529,7 @@ def run_batched_two_sided_screen(
 
             def _infer(net: TankActorNet, sl: np.ndarray, h_in: torch.Tensor):
                 sv, ter, at, am, et, em, gv, actm = slice_team_obs(sub_obs, sl)
-                with torch.no_grad():
+                with torch.inference_mode():
                     a_t, _, _, h_next = sample_masked_actions(
                         net,
                         {
@@ -1448,30 +1547,64 @@ def run_batched_two_sided_screen(
                     )
                 return (
                     a_t.cpu().numpy().reshape(n_act, n_per_team, 4).astype(np.uint8),
-                    h_next.reshape(n_act, n_per_team, h_dim),
+                    h_next.reshape(n_act, n_per_team, h_dim).clone(),
                 )
 
-            act_a, h_a_next = _infer(actor, actor_slots[active], h_a[active])
-            act_o, h_o_next = _infer(opp, opp_slots[active], h_o[active])
-            h_a[active] = h_a_next
-            h_o[active] = h_o_next
+            if is_mirror:
+                # Fuse both teams into a single forward pass (halves GPU kernel launches)
+                sv1, ter1, at1, am1, et1, em1, gv1, actm1 = slice_team_obs(sub_obs, actor_slots[active])
+                sv2, ter2, at2, am2, et2, em2, gv2, actm2 = slice_team_obs(sub_obs, opp_slots[active])
+                b_both = 2 * b_a
+                with torch.inference_mode():
+                    a_both, _, _, h_both = sample_masked_actions(
+                        actor,
+                        {
+                            "self_vec": torch.as_tensor(np.concatenate([sv1, sv2], axis=0), device=device).reshape(b_both, -1),
+                            "terrain": torch.as_tensor(np.concatenate([ter1, ter2], axis=0), device=device).reshape(b_both, -1),
+                            "ally_tokens": torch.as_tensor(np.concatenate([at1, at2], axis=0), device=device).reshape(b_both, at1.shape[2], at1.shape[3]),
+                            "ally_mask": torch.as_tensor(np.concatenate([am1, am2], axis=0), device=device).reshape(b_both, -1),
+                            "enemy_tokens": torch.as_tensor(np.concatenate([et1, et2], axis=0), device=device).reshape(b_both, et1.shape[2], et1.shape[3]),
+                            "enemy_mask": torch.as_tensor(np.concatenate([em1, em2], axis=0), device=device).reshape(b_both, -1),
+                            "global_vec": torch.as_tensor(np.concatenate([gv1, gv2], axis=0), device=device).reshape(b_both, -1),
+                            "action_masks": torch.as_tensor(np.concatenate([actm1, actm2], axis=0), device=device).reshape(b_both, -1),
+                        },
+                        torch.cat([h_a[active].reshape(b_a, h_dim), h_o[active].reshape(b_a, h_dim)], dim=0),
+                        deterministic=True,
+                    )
+                a_both_np = a_both.cpu().numpy().reshape(2 * n_act, n_per_team, 4).astype(np.uint8)
+                act_a = a_both_np[:n_act]
+                act_o = a_both_np[n_act:]
+                h_a[active] = h_both[:b_a].reshape(n_act, n_per_team, h_dim).clone()
+                h_o[active] = h_both[b_a:].reshape(n_act, n_per_team, h_dim).clone()
+            else:
+                act_a, h_a_next = _infer(actor, actor_slots[active], h_a[active])
+                act_o, h_o_next = _infer(opp, opp_slots[active], h_o[active])
+                h_a[active] = h_a_next
+                h_o[active] = h_o_next
 
             next_obs_list = list(obs_list)
             for idx, ei in enumerate(active):
+                prev_ammo = obs_list[ei]["self_vec"][: 2 * n_per_team, 9].copy()
+                prev_alive = (
+                    (obs_list[ei]["self_vec"][: 2 * n_per_team, 11] > 0.5)
+                    & (obs_list[ei]["self_vec"][: 2 * n_per_team, 12] < 0.5)
+                )
                 full_act = np.zeros((20, 4), dtype=np.uint8)
                 full_act[actor_slots[ei]] = act_a[idx]
                 full_act[opp_slots[ei]] = act_o[idx]
                 no, _, d, info = vec.envs[ei].step(full_act, ticks_per_step=6)
                 next_obs_list[ei] = no
+                cur_ammo = no["self_vec"][: 2 * n_per_team, 9]
+                ep_shots[ei] += int(np.sum(prev_alive & ((prev_ammo - cur_ammo) > 1e-6)))
                 if d:
                     done_mask[ei] = True
-                    ev = info.get("event_counts", {})
+                    ev = vec.envs[ei].get_event_counts()
                     results[ei] = {
                         "winner": int(info.get("winner", 2)),
                         "actor_team": int(specs[ei]["actor_team"]),
                         "ticks": int(info.get("tick", 0)),
-                        "shots": int(ev.get("fire", 0)),
-                        "kills": int(ev.get("kill", 0)),
+                        "shots": int(ep_shots[ei]),
+                        "kills": int(ev.get("tank_destroyed", 0)),
                         "ff": int(ev.get("friendly_fire", 0)),
                     }
             obs_list = next_obs_list
@@ -1497,7 +1630,6 @@ def run_batched_two_sided_screen(
         "ff_per_g": sum(r["ff"] for r in fin) / n_g,
     }
 
-
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="TankVex M4 CTDE MAPPO Kaggle T4 Runner (v3)")
     p.add_argument("--device", type=str, default="auto")
@@ -1505,6 +1637,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--n-per-team", type=int, default=2)
     p.add_argument("--gamma", type=float, default=0.997)
+    p.add_argument("--clip-eps", type=float, default=0.2)
     p.add_argument("--value-clip-eps", type=float, default=0.2)
     p.add_argument("--ppo-epochs", type=int, default=6)
     p.add_argument("--num-minibatches", type=int, default=4)
@@ -1534,6 +1667,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--kl-bc-decay-end-update", type=int, default=120)
     p.add_argument("--critic-ortho-init", action="store_true")
     p.add_argument("--grad-accum-full-batch", action="store_true")
+    p.add_argument("--no-adv-norm", action="store_true")
     # v3.1 decoupled BC artifact + 3-stage fail-fast gates
     p.add_argument("--bc-only", action="store_true")
     p.add_argument("--save-bc-ckpt", type=str, default=None)

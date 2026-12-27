@@ -77,6 +77,7 @@ class MAPPOConfig:
     kl_bc_decay_end_update: int = 120
     critic_ortho_init: bool = False
     grad_accum_full_batch: bool = False
+    normalize_advantages: bool = True
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -549,14 +550,70 @@ class MAPPOTrainer:
         kl_bc_coef = self.current_kl_bc_coef() if not actor_frozen else 0.0
         use_kl_bc = (not actor_frozen) and (kl_bc_coef > 0.0) and (self.bc_actor is not None)
 
-        # Normalize advantages globally across the full rollout batch
-        adv_mean = float(np.mean(buf.advantages))
-        adv_std = float(np.std(buf.advantages) + 1e-8)
-        norm_adv_np = (buf.advantages - adv_mean) / adv_std
+        # Normalize advantages globally across the full rollout batch (optional A/B)
+        if self.cfg.normalize_advantages:
+            adv_mean = float(np.mean(buf.advantages))
+            adv_std = float(np.std(buf.advantages) + 1e-8)
+            norm_adv_np = (buf.advantages - adv_mean) / adv_std
+        else:
+            norm_adv_np = buf.advantages.astype(np.float32, copy=False)
 
         env_indices = np.arange(buf.num_envs)
         mb_envs = max(1, buf.num_envs // max(1, self.cfg.num_minibatches))
         total_alive_all = float(max(np.sum(buf.alive_mask), 1.0))
+
+        # Pre-stage full rollout buffer onto target device ONCE across all PPO epochs
+        # (eliminates 5x redundant CPU fancy-index copies and PCIe H2D transfers).
+        t_len_all = buf.steps
+        n_e_all = buf.num_envs
+        n_a_all = buf.n_agents
+        dev_c_tok = torch.as_tensor(buf.critic_tokens, device=self.device)
+        dev_c_msk = torch.as_tensor(buf.critic_mask, device=self.device)
+        dev_c_glb = torch.as_tensor(buf.critic_global, device=self.device)
+        dev_old_val = torch.as_tensor(buf.values, device=self.device)
+        dev_ret = torch.as_tensor(buf.returns, device=self.device)
+
+        dev_bc_logits: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        if not actor_frozen:
+            dev_h0 = torch.as_tensor(buf.h_in[0], device=self.device)
+            dev_dones = torch.as_tensor(buf.dones, device=self.device)
+            dev_s_v = torch.as_tensor(buf.self_vec, device=self.device)
+            dev_ter = torch.as_tensor(buf.terrain, device=self.device)
+            dev_a_t = torch.as_tensor(buf.ally_tokens, device=self.device)
+            dev_a_m = torch.as_tensor(buf.ally_mask, device=self.device)
+            dev_e_t = torch.as_tensor(buf.enemy_tokens, device=self.device)
+            dev_e_m = torch.as_tensor(buf.enemy_mask, device=self.device)
+            dev_g_v = torch.as_tensor(buf.global_vec, device=self.device)
+            dev_am = torch.as_tensor(buf.action_masks, device=self.device)
+            dev_act = torch.as_tensor(buf.actions, device=self.device)
+            dev_old_logp = torch.as_tensor(buf.logp, device=self.device)
+            dev_alive = torch.as_tensor(buf.alive_mask, device=self.device)
+            dev_adv = torch.as_tensor(norm_adv_np, device=self.device)
+
+            # Precompute frozen bc_actor logits ONCE before the ppo_epochs loop
+            # (eliminates (ppo_epochs - 1) redundant forward passes with bit-exact parity).
+            if use_kl_bc and self.bc_actor is not None:
+                with torch.inference_mode():
+                    b_all = n_e_all * n_a_all
+                    bc_h0_all = torch.zeros((b_all, buf.hidden_dim), dtype=dev_h0.dtype, device=self.device)
+                    bc_dones_all = dev_dones.unsqueeze(-1).expand(t_len_all, n_e_all, n_a_all).reshape(t_len_all, b_all)
+                    bm_all, bs_all, bt_all, bf_all, _ = self.bc_actor.forward_sequence(
+                        dev_s_v.reshape(t_len_all, b_all, SELF_DIM),
+                        dev_ter.reshape(t_len_all, b_all, TERRAIN_DIM),
+                        dev_a_t.reshape(t_len_all, b_all, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM),
+                        dev_a_m.reshape(t_len_all, b_all, MAX_ALLY_SLOTS),
+                        dev_e_t.reshape(t_len_all, b_all, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM),
+                        dev_e_m.reshape(t_len_all, b_all, MAX_ENEMY_SLOTS),
+                        dev_g_v.reshape(t_len_all, b_all, GLOBAL_DIM),
+                        bc_h0_all,
+                        bc_dones_all,
+                    )
+                    dev_bc_logits = (
+                        bm_all.reshape(t_len_all, n_e_all, n_a_all, -1).clone(),
+                        bs_all.reshape(t_len_all, n_e_all, n_a_all, -1).clone(),
+                        bt_all.reshape(t_len_all, n_e_all, n_a_all, -1).clone(),
+                        bf_all.reshape(t_len_all, n_e_all, n_a_all, -1).clone(),
+                    )
 
         policy_losses: List[float] = []
         value_losses: List[float] = []
@@ -584,19 +641,23 @@ class MAPPOTrainer:
                 n_a = buf.n_agents
                 b_agents = b_e * n_a
                 env_frac = float(b_e) / float(buf.num_envs)
+                is_full = (b_e == n_e_all) and (start == 0)
+                e_idx_t = None if is_full else torch.as_tensor(e_idx, dtype=torch.long, device=self.device)
 
-                # Critic minibatch [T * B_e, ...]
-                c_tok = torch.as_tensor(buf.critic_tokens[:, e_idx], device=self.device).reshape(
-                    t_len * b_e, 20, CRITIC_TOKEN_DIM
-                )
-                c_msk = torch.as_tensor(buf.critic_mask[:, e_idx], device=self.device).reshape(
-                    t_len * b_e, 20
-                )
-                c_glb = torch.as_tensor(buf.critic_global[:, e_idx], device=self.device).reshape(
-                    t_len * b_e, GLOBAL_DIM
-                )
-                old_val = torch.as_tensor(buf.values[:, e_idx], device=self.device).reshape(-1)
-                ret_t = torch.as_tensor(buf.returns[:, e_idx], device=self.device).reshape(-1)
+                # Critic minibatch [T * B_e, ...] (zero-copy when full-batch, GPU index_select otherwise)
+                if is_full:
+                    c_tok = dev_c_tok.reshape(t_len * b_e, 20, CRITIC_TOKEN_DIM)
+                    c_msk = dev_c_msk.reshape(t_len * b_e, 20)
+                    c_glb = dev_c_glb.reshape(t_len * b_e, GLOBAL_DIM)
+                    old_val = dev_old_val.reshape(-1)
+                    ret_t = dev_ret.reshape(-1)
+                else:
+                    assert e_idx_t is not None
+                    c_tok = dev_c_tok.index_select(1, e_idx_t).reshape(t_len * b_e, 20, CRITIC_TOKEN_DIM)
+                    c_msk = dev_c_msk.index_select(1, e_idx_t).reshape(t_len * b_e, 20)
+                    c_glb = dev_c_glb.index_select(1, e_idx_t).reshape(t_len * b_e, GLOBAL_DIM)
+                    old_val = dev_old_val.index_select(1, e_idx_t).reshape(-1)
+                    ret_t = dev_ret.index_select(1, e_idx_t).reshape(-1)
 
                 pred_val = self.critic(c_tok, c_msk, c_glb).squeeze(-1)
                 ret_norm_t = self.ret_norm.normalize(ret_t)
@@ -642,43 +703,47 @@ class MAPPOTrainer:
                 if actor_frozen:
                     continue
 
-                # Vectorized Actor minibatch: single bulk host->GPU transfer + [T*B] pre-encode
-                h0 = torch.as_tensor(buf.h_in[0, e_idx], device=self.device).reshape(
-                    b_agents, buf.hidden_dim
-                )
-                dones_t = (
-                    torch.as_tensor(buf.dones[:, e_idx], device=self.device)
-                    .unsqueeze(-1)
-                    .expand(t_len, b_e, n_a)
-                    .reshape(t_len, b_agents)
-                )
-                s_v = torch.as_tensor(buf.self_vec[:, e_idx], device=self.device).reshape(
-                    t_len, b_agents, SELF_DIM
-                )
-                ter = torch.as_tensor(buf.terrain[:, e_idx], device=self.device).reshape(
-                    t_len, b_agents, TERRAIN_DIM
-                )
-                a_t = torch.as_tensor(buf.ally_tokens[:, e_idx], device=self.device).reshape(
-                    t_len, b_agents, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM
-                )
-                a_m = torch.as_tensor(buf.ally_mask[:, e_idx], device=self.device).reshape(
-                    t_len, b_agents, MAX_ALLY_SLOTS
-                )
-                e_t = torch.as_tensor(buf.enemy_tokens[:, e_idx], device=self.device).reshape(
-                    t_len, b_agents, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM
-                )
-                e_m = torch.as_tensor(buf.enemy_mask[:, e_idx], device=self.device).reshape(
-                    t_len, b_agents, MAX_ENEMY_SLOTS
-                )
-                g_v = torch.as_tensor(buf.global_vec[:, e_idx], device=self.device).reshape(
-                    t_len, b_agents, GLOBAL_DIM
-                )
-                am = torch.as_tensor(buf.action_masks[:, e_idx], device=self.device).reshape(
-                    t_len * b_agents, ACTION_MASK_DIM
-                )
-                act_t = torch.as_tensor(buf.actions[:, e_idx], device=self.device).reshape(
-                    t_len * b_agents, 4
-                )
+                # Vectorized Actor minibatch from pre-staged GPU tensors (zero PCIe copy)
+                if is_full:
+                    h0 = dev_h0.reshape(b_agents, buf.hidden_dim)
+                    dones_t = dev_dones.unsqueeze(-1).expand(t_len, b_e, n_a).reshape(t_len, b_agents)
+                    s_v = dev_s_v.reshape(t_len, b_agents, SELF_DIM)
+                    ter = dev_ter.reshape(t_len, b_agents, TERRAIN_DIM)
+                    a_t = dev_a_t.reshape(t_len, b_agents, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM)
+                    a_m = dev_a_m.reshape(t_len, b_agents, MAX_ALLY_SLOTS)
+                    e_t = dev_e_t.reshape(t_len, b_agents, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)
+                    e_m = dev_e_m.reshape(t_len, b_agents, MAX_ENEMY_SLOTS)
+                    g_v = dev_g_v.reshape(t_len, b_agents, GLOBAL_DIM)
+                    am = dev_am.reshape(t_len * b_agents, ACTION_MASK_DIM)
+                    act_t = dev_act.reshape(t_len * b_agents, 4)
+                    old_logp = dev_old_logp
+                    alive = dev_alive
+                    adv = dev_adv.unsqueeze(-1)
+                else:
+                    assert e_idx_t is not None
+                    h0 = dev_h0.index_select(0, e_idx_t).reshape(b_agents, buf.hidden_dim)
+                    dones_t = (
+                        dev_dones.index_select(1, e_idx_t)
+                        .unsqueeze(-1)
+                        .expand(t_len, b_e, n_a)
+                        .reshape(t_len, b_agents)
+                    )
+                    s_v = dev_s_v.index_select(1, e_idx_t).reshape(t_len, b_agents, SELF_DIM)
+                    ter = dev_ter.index_select(1, e_idx_t).reshape(t_len, b_agents, TERRAIN_DIM)
+                    a_t = dev_a_t.index_select(1, e_idx_t).reshape(
+                        t_len, b_agents, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM
+                    )
+                    a_m = dev_a_m.index_select(1, e_idx_t).reshape(t_len, b_agents, MAX_ALLY_SLOTS)
+                    e_t = dev_e_t.index_select(1, e_idx_t).reshape(
+                        t_len, b_agents, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM
+                    )
+                    e_m = dev_e_m.index_select(1, e_idx_t).reshape(t_len, b_agents, MAX_ENEMY_SLOTS)
+                    g_v = dev_g_v.index_select(1, e_idx_t).reshape(t_len, b_agents, GLOBAL_DIM)
+                    am = dev_am.index_select(1, e_idx_t).reshape(t_len * b_agents, ACTION_MASK_DIM)
+                    act_t = dev_act.index_select(1, e_idx_t).reshape(t_len * b_agents, 4)
+                    old_logp = dev_old_logp.index_select(1, e_idx_t)
+                    alive = dev_alive.index_select(1, e_idx_t)
+                    adv = dev_adv.index_select(1, e_idx_t).unsqueeze(-1)
 
                 m_lg, s_lg, t_lg, f_lg, _ = self.actor.forward_sequence(
                     s_v, ter, a_t, a_m, e_t, e_m, g_v, h0, dones_t
@@ -694,10 +759,6 @@ class MAPPOTrainer:
                     t_len, b_e, n_a
                 )
                 new_ent = sum(d.entropy() for d in dists).reshape(t_len, b_e, n_a)
-
-                old_logp = torch.as_tensor(buf.logp[:, e_idx], device=self.device)
-                alive = torch.as_tensor(buf.alive_mask[:, e_idx], device=self.device)
-                adv = torch.as_tensor(norm_adv_np[:, e_idx], device=self.device).unsqueeze(-1)
 
                 log_ratio = torch.clamp(new_logp - old_logp, -20.0, 20.0)
                 ratio = torch.exp(log_ratio)
@@ -715,17 +776,14 @@ class MAPPOTrainer:
                 actor_loss = pg_loss - ent_coef * ent_loss
 
                 kl_bc_val = 0.0
-                if use_kl_bc and self.bc_actor is not None:
-                    with torch.no_grad():
-                        bc_h0 = torch.zeros_like(h0)
-                        bm, bs, bt, bf, _ = self.bc_actor.forward_sequence(
-                            s_v, ter, a_t, a_m, e_t, e_m, g_v, bc_h0, dones_t
-                        )
-                        bc_flat = (
-                            bm.reshape(t_len * b_agents, -1),
-                            bs.reshape(t_len * b_agents, -1),
-                            bt.reshape(t_len * b_agents, -1),
-                            bf.reshape(t_len * b_agents, -1),
+                if dev_bc_logits is not None:
+                    if is_full:
+                        bc_flat = tuple(x.reshape(t_len * b_agents, -1) for x in dev_bc_logits)
+                    else:
+                        assert e_idx_t is not None
+                        bc_flat = tuple(
+                            x.index_select(1, e_idx_t).reshape(t_len * b_agents, -1)
+                            for x in dev_bc_logits
                         )
                     kl_elem = strict_masked_kl_divergence(flat_logits, bc_flat, am).reshape(
                         t_len, b_e, n_a
