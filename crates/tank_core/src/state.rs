@@ -51,6 +51,7 @@ pub struct WorldState {
     pub stuck_ticks: [u16; MAX_TANKS],
     pub fired_this_tick: [bool; MAX_TANKS],
     pub last_fired_tick: [u32; MAX_TANKS],
+    pub last_combat_tick: u32,
     // Per-team fog-of-war detection & last-known enemy memory (zero omniscient leak)
     pub enemy_visible: [[bool; MAX_TANKS]; 2],
     pub enemy_known: [[bool; MAX_TANKS]; 2],
@@ -100,6 +101,7 @@ impl WorldState {
             stuck_ticks: [0; MAX_TANKS],
             fired_this_tick: [false; MAX_TANKS],
             last_fired_tick: [0; MAX_TANKS],
+            last_combat_tick: 0,
             enemy_visible: [[false; MAX_TANKS]; 2],
             enemy_known: [[false; MAX_TANKS]; 2],
             enemy_last_x_mm: [[0; MAX_TANKS]; 2],
@@ -206,6 +208,7 @@ impl WorldState {
     pub fn state_hash(&self) -> u64 {
         let mut h = Fnv1a64::new();
         h.write_u32(self.tick);
+        h.write_u32(self.last_combat_tick);
         h.write_u32(self.active_tanks as u32);
         for i in 0..self.active_tanks {
             h.write_u8(self.team[i]);
