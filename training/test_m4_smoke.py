@@ -729,6 +729,18 @@ def test_v3_1_live_ffi_bc_and_mappo() -> None:
         assert 0.0 <= rb_audit["stuck_step_rate"] <= 1.0
         assert "active_stuck_step_rate" in rb_audit
         assert 0.0 <= rb_audit["active_stuck_step_rate"] <= rb_audit["stuck_step_rate"] <= 1.0
+
+        from training.train_m4_kaggle import run_batched_two_sided_screen
+
+        sc = run_batched_two_sided_screen(
+            trainer.actor,
+            None,
+            device,
+            n_per_team=cfg.n_per_team,
+            seeds=(9201,),
+        )
+        assert sc["games"] == 2 and (sc["wins"] + sc["losses"] + sc["draws"]) == 2
+        assert sc["avg_dur_s"] > 0.0
     finally:
         vec.close()
 
@@ -1171,6 +1183,30 @@ def test_league_lite_pool_and_dual_team_slots() -> None:
     assert added2 and abs(wr2 - 0.70) < 1e-6 and len(pool.snapshots) == 2
 
 
+
+def test_post_screen_ranking_and_cli() -> None:
+    """Catching test: post-screen ranking skips warmup when post-warmup exists & CLI defaults stay off."""
+    import sys
+    from training.train_m4_kaggle import parse_args as train_parse_args, rank_screen_candidates
+
+    old_argv = sys.argv
+    try:
+        sys.argv = ["train_m4_kaggle.py"]
+        parsed = train_parse_args()
+        assert parsed.post_screen_top_k == 0
+        assert parsed.post_screen_best_out is None
+    finally:
+        sys.argv = old_argv
+
+    recs = [
+        {"step": 12, "ckpt_id": "u12", "agg_wr": 0.90, "worst_p": 0.80, "vs_u200_wr": 0.0, "mirror_draw": 0.5, "vs_u200_draw": 0.8},
+        {"step": 24, "ckpt_id": "u24", "agg_wr": 0.85, "worst_p": 0.65, "vs_u200_wr": 0.75, "mirror_draw": 0.0, "vs_u200_draw": 0.25},
+        {"step": 36, "ckpt_id": "u36", "agg_wr": 0.72, "worst_p": 0.35, "vs_u200_wr": 0.0, "mirror_draw": 0.75, "vs_u200_draw": 0.75},
+    ]
+    top2 = rank_screen_candidates(recs, warmup_updates=12, top_k=2)
+    assert [r["ckpt_id"] for r in top2] == ["u24", "u36"], top2
+    assert rank_screen_candidates(recs, warmup_updates=12, top_k=0) == []
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1196,6 +1232,7 @@ def main() -> None:
     test_patch_minimal_1_pointer_counts_and_strict_kl()
     test_pfsp_stratified_and_resume_lr()
     test_league_lite_pool_and_dual_team_slots()
+    test_post_screen_ranking_and_cli()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
