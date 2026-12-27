@@ -76,7 +76,20 @@ def test_parity_and_throughput() -> None:
         assert h_rb == EXPECTED_RULEBOT_HASH, (
             f"RuleBot parity mismatch: got {h_rb:#018x}, expected {EXPECTED_RULEBOT_HASH:#018x}"
         )
-        assert reward_hp_abs > 0.0, "Expected non-zero HP shaping reward during combat"
+
+        # 3b. Asymmetric combat shaping reward check (symmetric mirror has lost0 == lost1 -> r_hp == 0)
+        env.reset(seed=42, map_id=0, comp_mode=0, n_per_team=10, opponent="rule_bot_4p")
+        asym_hp_abs = 0.0
+        for _ in range(400):
+            act_b = env.rule_bot_actions(personality_mode=1)
+            act_f = env.rule_bot_actions(personality_mode=2)
+            act = act_b.copy()
+            act[10:] = act_f[10:]
+            _, rew, done, _ = env.step(act, ticks_per_step=6)
+            asym_hp_abs += float(np.abs(rew["r_hp"]).sum())
+            if done:
+                break
+        assert asym_hp_abs > 0.0, "Expected non-zero HP/crew shaping reward during asymmetric combat"
 
         # 4. Vectorized env smoke test (4 parallel envs across 3 maps, variable team sizes)
         vec = TankVexVecEnv(num_envs=4, map_ids=[0, 1, 2, 0])
