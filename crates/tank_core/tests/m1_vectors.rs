@@ -821,7 +821,8 @@ fn test_war_thunder_dm_guards_a_b_c_and_kill_conditions() {
 #[test]
 fn test_recon_radio_ping_defeats_corner_wiggle_after_60s() {
     use tank_core::physics::RECON_NO_COMBAT_TICKS;
-    let map = MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap();
+    let map =
+        MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap();
     let mut state = WorldState::new(777);
     map.spawn_teams(&mut state, 1, |_| TankClass::Medium);
     state.x_mm[0] = 50_000;
@@ -836,7 +837,11 @@ fn test_recon_radio_ping_defeats_corner_wiggle_after_60s() {
     for t in 0..RECON_NO_COMBAT_TICKS {
         // Simulate wiggling >25m every 300 ticks so idle_ticks never reaches 1350
         if t % 300 == 299 {
-            state.x_mm[1] = if state.x_mm[1] > 900_000 { 860_000 } else { 950_000 };
+            state.x_mm[1] = if state.x_mm[1] > 900_000 {
+                860_000
+            } else {
+                950_000
+            };
         }
         step_world(&mut state, &map, &actions);
     }

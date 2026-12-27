@@ -274,47 +274,105 @@ fn ffi_event_counts_accumulate_and_reset() {
         let mut action_masks = vec![0u8; 20 * TANK_ACTION_MASK_DIM];
         let mut fire_mask_reasons = vec![0u8; 20];
         let mut obs = TankObsBuffers {
-            obs_self: obs_self.as_mut_ptr(), obs_self_len: obs_self.len(),
-            obs_terrain: obs_terrain.as_mut_ptr(), obs_terrain_len: obs_terrain.len(),
-            obs_ally: obs_ally.as_mut_ptr(), obs_ally_len: obs_ally.len(),
-            obs_ally_mask: obs_ally_mask.as_mut_ptr(), obs_ally_mask_len: obs_ally_mask.len(),
-            obs_enemy: obs_enemy.as_mut_ptr(), obs_enemy_len: obs_enemy.len(),
-            obs_enemy_mask: obs_enemy_mask.as_mut_ptr(), obs_enemy_mask_len: obs_enemy_mask.len(),
-            obs_global: obs_global.as_mut_ptr(), obs_global_len: obs_global.len(),
-            critic_tokens: critic_tokens.as_mut_ptr(), critic_tokens_len: critic_tokens.len(),
-            critic_mask: critic_mask.as_mut_ptr(), critic_mask_len: critic_mask.len(),
-            action_masks: action_masks.as_mut_ptr(), action_masks_len: action_masks.len(),
-            fire_mask_reasons: fire_mask_reasons.as_mut_ptr(), fire_mask_reasons_len: fire_mask_reasons.len(),
+            obs_self: obs_self.as_mut_ptr(),
+            obs_self_len: obs_self.len(),
+            obs_terrain: obs_terrain.as_mut_ptr(),
+            obs_terrain_len: obs_terrain.len(),
+            obs_ally: obs_ally.as_mut_ptr(),
+            obs_ally_len: obs_ally.len(),
+            obs_ally_mask: obs_ally_mask.as_mut_ptr(),
+            obs_ally_mask_len: obs_ally_mask.len(),
+            obs_enemy: obs_enemy.as_mut_ptr(),
+            obs_enemy_len: obs_enemy.len(),
+            obs_enemy_mask: obs_enemy_mask.as_mut_ptr(),
+            obs_enemy_mask_len: obs_enemy_mask.len(),
+            obs_global: obs_global.as_mut_ptr(),
+            obs_global_len: obs_global.len(),
+            critic_tokens: critic_tokens.as_mut_ptr(),
+            critic_tokens_len: critic_tokens.len(),
+            critic_mask: critic_mask.as_mut_ptr(),
+            critic_mask_len: critic_mask.len(),
+            action_masks: action_masks.as_mut_ptr(),
+            action_masks_len: action_masks.len(),
+            fire_mask_reasons: fire_mask_reasons.as_mut_ptr(),
+            fire_mask_reasons_len: fire_mask_reasons.len(),
         };
         let mut r_win = vec![0.0f32; 20];
         let mut r_hp = vec![0.0f32; 20];
         let mut r_ff = vec![0.0f32; 20];
         let mut rew = TankRewardBuffers {
-            r_win: r_win.as_mut_ptr(), r_win_len: r_win.len(),
-            r_hp: r_hp.as_mut_ptr(), r_hp_len: r_hp.len(),
-            r_ff: r_ff.as_mut_ptr(), r_ff_len: r_ff.len(),
+            r_win: r_win.as_mut_ptr(),
+            r_win_len: r_win.len(),
+            r_hp: r_hp.as_mut_ptr(),
+            r_hp_len: r_hp.len(),
+            r_ff: r_ff.as_mut_ptr(),
+            r_ff_len: r_ff.len(),
         };
         let mut info = TankStepInfo {
-            tick: 0, active_tanks: 0, done: 0, winner: 0, team0_alive: 0, team1_alive: 0, _pad: 0, state_hash: 0,
+            tick: 0,
+            active_tanks: 0,
+            done: 0,
+            winner: 0,
+            team0_alive: 0,
+            team1_alive: 0,
+            _pad: 0,
+            state_hash: 0,
         };
-        assert_eq!(tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs, &mut info), TANK_OK);
+        assert_eq!(
+            tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs, &mut info),
+            TANK_OK
+        );
         let mut tiny = [0u32; 4];
-        assert_eq!(tank_env_get_event_counts(handle, tiny.as_mut_ptr(), tiny.len()), TANK_ERR_BUFFER_TOO_SMALL);
+        assert_eq!(
+            tank_env_get_event_counts(handle, tiny.as_mut_ptr(), tiny.len()),
+            TANK_ERR_BUFFER_TOO_SMALL
+        );
         let mut counts = [0u32; TANK_EVENT_KIND_COUNT];
         let mut actions = vec![0u8; 20 * TANK_ACTION_DIM];
         for _ in 0..400 {
-            assert_eq!(tank_env_rule_bot_actions(handle, 1, actions.as_mut_ptr(), actions.len()), TANK_OK);
-            assert_eq!(tank_env_step(handle, actions.as_ptr(), actions.len(), 6, &mut obs, &mut rew, &mut info), TANK_OK);
+            assert_eq!(
+                tank_env_rule_bot_actions(handle, 1, actions.as_mut_ptr(), actions.len()),
+                TANK_OK
+            );
+            assert_eq!(
+                tank_env_step(
+                    handle,
+                    actions.as_ptr(),
+                    actions.len(),
+                    6,
+                    &mut obs,
+                    &mut rew,
+                    &mut info
+                ),
+                TANK_OK
+            );
             if info.done != 0 {
                 break;
             }
         }
-        assert_eq!(tank_env_get_event_counts(handle, counts.as_mut_ptr(), counts.len()), TANK_OK);
+        assert_eq!(
+            tank_env_get_event_counts(handle, counts.as_mut_ptr(), counts.len()),
+            TANK_OK
+        );
         let combat_hits = counts[3] + counts[4] + counts[5] + counts[6];
-        assert!(combat_hits > 0, "Expected non-zero combat shell outcomes, got {:?}", counts);
-        assert_eq!(tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs, &mut info), TANK_OK);
-        assert_eq!(tank_env_get_event_counts(handle, counts.as_mut_ptr(), counts.len()), TANK_OK);
-        assert_eq!(counts.iter().sum::<u32>(), 0, "Reset must clear event_counts");
+        assert!(
+            combat_hits > 0,
+            "Expected non-zero combat shell outcomes, got {:?}",
+            counts
+        );
+        assert_eq!(
+            tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs, &mut info),
+            TANK_OK
+        );
+        assert_eq!(
+            tank_env_get_event_counts(handle, counts.as_mut_ptr(), counts.len()),
+            TANK_OK
+        );
+        assert_eq!(
+            counts.iter().sum::<u32>(),
+            0,
+            "Reset must clear event_counts"
+        );
         assert_eq!(tank_env_destroy(handle), TANK_OK);
     }
 }

@@ -569,7 +569,8 @@ fn update_detection(state: &mut WorldState, map: &MapGrid) {
                 state.enemy_visible[team][e] = false;
                 continue;
             }
-            let recon_ping = state.tick.saturating_sub(state.last_combat_tick) >= RECON_NO_COMBAT_TICKS;
+            let recon_ping =
+                state.tick.saturating_sub(state.last_combat_tick) >= RECON_NO_COMBAT_TICKS;
             let mut spotted = recon_ping || state.idle_ticks[e] >= IDLE_EXPOSURE_TICKS;
             if !spotted {
                 for o in 0..n {
