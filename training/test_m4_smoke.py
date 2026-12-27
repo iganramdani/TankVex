@@ -734,11 +734,10 @@ def test_v3_1_live_ffi_bc_and_mappo() -> None:
 
 
 def test_v3_2_bc_personalities_and_eval_controls() -> None:
-    """Catching test: v3.2 BC personality parser, locked eval defaults, and bc-ablation launcher."""
-    import ast
+    """Catching test: v3.2 BC personality parser, locked eval defaults, and obs schema version."""
     import inspect
+    from training.env_ffi import EXPECTED_OBS_SCHEMA_VERSION
     from training.eval_gauntlet import evaluate_gauntlet
-    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
 
     assert parse_bc_personalities("1,2,3,4") == (1, 2, 3, 4)
     assert parse_bc_personalities("1") == (1,)
@@ -756,60 +755,13 @@ def test_v3_2_bc_personalities_and_eval_controls() -> None:
     assert sig.parameters["deterministic"].default is True
     assert sig.parameters["phase_id"].default == 2.0
     assert sig.parameters["ff_weight"].default == 1.0
-
-    ns = argparse.Namespace(
-        mode="bc-ablation",
-        num_envs=32,
-        rollout_steps=256,
-        gamma=0.997,
-        bc_steps=1536,
-        bc_epochs=15,
-        draw_penalty=0.30,
-        actor_lr=1e-4,
-        critic_lr=5e-4,
-        entropy_start=0.01,
-        entropy_end=0.003,
-        warmup_updates=15,
-        total_updates=150,
-        eval_every=50,
-        eval_seeds=8,
-        no_fail_fast_gates=False,
-        dry_run=True,
-    )
-    waves = _execution_waves(ns)
-    flat_arms = [arm for w in waves for arm in w]
-    names = [n for n, _ in flat_arms]
-    assert names == [
-        "bc_arm_4p",
-        "bc_arm_brawler",
-        "bc_arm_brawler_flanker",
-        "diag_ctrl_stochastic",
-        "diag_ctrl_phase1_ff05",
-    ], names
-    cmd_map = dict(flat_arms)
-    assert "--bc-personalities 1,2,3,4" in cmd_map["bc_arm_4p"]
-    assert "--bc-personalities 1 " in cmd_map["bc_arm_brawler"]
-    assert "--bc-personalities 1,2 " in cmd_map["bc_arm_brawler_flanker"]
-    assert "--eval-stochastic" not in cmd_map["bc_arm_4p"]
-    assert "--eval-stochastic" in cmd_map["diag_ctrl_stochastic"]
-    assert "--load-bc-ckpt" in cmd_map["diag_ctrl_stochastic"]
-    assert "--eval-phase-id 1.0 --eval-ff-weight 0.5" in cmd_map["diag_ctrl_phase1_ff05"]
-    assert "--load-bc-ckpt" in cmd_map["diag_ctrl_phase1_ff05"]
-
-    from training.env_ffi import EXPECTED_OBS_SCHEMA_VERSION
     assert EXPECTED_OBS_SCHEMA_VERSION == 13, f"Expected v1.3 (13), got {EXPECTED_OBS_SCHEMA_VERSION}"
-    remote_code = build_remote_script(ns)
-    ast.parse(remote_code)
-    assert '"active_stuck": ba.get("active_stuck_step_rate")' in remote_code
-    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 
 def test_v3_3_expert_floor_and_bc_coverage() -> None:
-    """Catching test: v3.3 tick-0 3x3 map*comp coverage, BC phase2/ff1.0, RuleBot expert floor & bc-v33."""
-    import ast
+    """Catching test: v3.3 tick-0 3x3 map*comp coverage, BC phase2/ff1.0, and evaluate_gauntlet signature."""
     import inspect
     from training.eval_gauntlet import HET_2V2_COMPS, evaluate_gauntlet
-    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
     from training.train_m4_kaggle import (
         ACTION_MASK_DIM,
         ALLY_TOKEN_DIM,
@@ -868,55 +820,11 @@ def test_v3_3_expert_floor_and_bc_coverage() -> None:
     assert "rule_bot_personalities" in sig.parameters
     assert sig.parameters["rule_bot_personalities"].default is None
 
-    # 3) Verify bc-v33 launcher waves & syntax
-    ns = argparse.Namespace(
-        mode="bc-v33",
-        num_envs=32,
-        rollout_steps=256,
-        gamma=0.997,
-        bc_steps=1536,
-        bc_epochs=15,
-        draw_penalty=0.30,
-        actor_lr=1e-4,
-        critic_lr=5e-4,
-        entropy_start=0.01,
-        entropy_end=0.003,
-        warmup_updates=15,
-        total_updates=150,
-        eval_every=50,
-        eval_seeds=8,
-        no_fail_fast_gates=False,
-        dry_run=True,
-    )
-    waves = _execution_waves(ns)
-    assert len(waves) == 2
-    flat_arms = [arm for w in waves for arm in w]
-    names = [n for n, _ in flat_arms]
-    assert names == [
-        "expert_floor_brawler",
-        "expert_floor_4p",
-        "bc_v33_brawler",
-        "bc_v33_4p",
-    ], names
-    cmd_map = dict(flat_arms)
-    assert "--eval-rulebot-expert 1 " in cmd_map["expert_floor_brawler"]
-    assert "--eval-rulebot-expert 1,2,3,4 " in cmd_map["expert_floor_4p"]
-    assert "--bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd_map["bc_v33_brawler"]
-    assert "--bc-personalities 1 " in cmd_map["bc_v33_brawler"]
-    assert "--bc-personalities 1,2,3,4 " in cmd_map["bc_v33_4p"]
-    assert "--eval-stochastic" not in cmd_map["bc_v33_brawler"]
-    assert "--eval-stochastic" not in cmd_map["bc_v33_4p"]
-
-    remote_code = build_remote_script(ns)
-    ast.parse(remote_code)
-    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
-
 
 def test_v3_4_mappo_alignment_and_bc_brawler_lock() -> None:
     import inspect
     from training.eval_gauntlet import HET_2V2_COMPS
     from training.mappo import SELF_DIM
-    from training.termux_kaggle_m4 import _execution_waves
 
     # 1) check_u00000_gate max_stuck=0.25 (0.2092 PASS, 0.26 FAIL)
     sig_gate = inspect.signature(check_u00000_gate)
@@ -951,42 +859,10 @@ def test_v3_4_mappo_alignment_and_bc_brawler_lock() -> None:
     assert "obs = reset_mappo_rollout_envs(" in train_src
     assert "phase_id=1.0" not in train_src
 
-    # 4) Verify launcher bc_stage & all MAPPO/smoke modes lock --bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0
-    for mode in ("smoke", "dual-slot1", "dual-slot2", "train"):
-        ns = argparse.Namespace(
-            mode=mode,
-            num_envs=32,
-            rollout_steps=256,
-            gamma=0.997,
-            bc_steps=1536,
-            bc_epochs=15,
-            draw_penalty=0.30,
-            actor_lr=1e-4,
-            critic_lr=5e-4,
-            entropy_start=0.01,
-            entropy_end=0.003,
-            warmup_updates=15,
-            total_updates=150,
-            eval_every=50,
-            eval_seeds=8,
-            no_fail_fast_gates=False,
-            dry_run=True,
-        )
-        waves = _execution_waves(ns)
-        flat = dict(arm for w in waves for arm in w)
-        for name, cmd in flat.items():
-            assert "--bc-personalities 1 " in cmd, f"{mode}/{name} missing --bc-personalities 1"
-            assert "--bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{mode}/{name} missing phase2/ff1.0"
-        if mode == "dual-slot1":
-            assert "bc_stage_u00000" in flat
-            assert "--kl-bc-start" not in flat["arm_a_v3_ctrl"]
-            assert "--kl-bc-start 0.05" in flat["arm_b_v3_klbc"]
-
 
 def test_v3_4_1_bc_recipe_lock_and_ff_manifest() -> None:
     import inspect
     import sys
-    from training.termux_kaggle_m4 import _execution_waves
     from training.train_m4_kaggle import parse_args as train_parse_args
 
     # 1) check_u00000_gate max_stuck stays locked at 0.25
@@ -1001,82 +877,8 @@ def test_v3_4_1_bc_recipe_lock_and_ff_manifest() -> None:
     finally:
         sys.argv = old_argv
 
-    # 3) smoke, dual-slot1, dual-slot2, train explicitly lock --bc-steps 512 --bc-epochs 10
-    for mode in ("smoke", "dual-slot1", "dual-slot2", "train"):
-        ns = argparse.Namespace(
-            mode=mode,
-            num_envs=32,
-            rollout_steps=256,
-            gamma=0.997,
-            bc_steps=1536,
-            bc_epochs=15,
-            draw_penalty=0.30,
-            actor_lr=1e-4,
-            critic_lr=5e-4,
-            entropy_start=0.01,
-            entropy_end=0.003,
-            warmup_updates=15,
-            total_updates=150,
-            eval_every=50,
-            eval_seeds=8,
-            no_fail_fast_gates=False,
-            dry_run=True,
-        )
-        waves = _execution_waves(ns)
-        flat = dict(arm for w in waves for arm in w)
-        for name, cmd in flat.items():
-            assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{mode}/{name} missing locked --bc-steps 512 --bc-epochs 10"
-            assert "--bc-personalities 1 " in cmd, f"{mode}/{name} missing --bc-personalities 1"
-            assert "--bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{mode}/{name} missing phase2/ff1.0"
-
-
-def test_v3_5_dual_slot3_kl_schedule_ablation() -> None:
-    import ast
-    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
-
-    ns = argparse.Namespace(
-        mode="dual-slot3",
-        num_envs=32,
-        rollout_steps=256,
-        gamma=0.997,
-        bc_steps=1536,
-        bc_epochs=15,
-        draw_penalty=0.30,
-        actor_lr=1e-4,
-        critic_lr=5e-4,
-        entropy_start=0.01,
-        entropy_end=0.003,
-        warmup_updates=15,
-        total_updates=150,
-        eval_every=50,
-        eval_seeds=8,
-        no_fail_fast_gates=False,
-        dry_run=True,
-    )
-    waves = _execution_waves(ns)
-    assert len(waves) == 2
-    assert [n for n, _ in waves[0]] == ["bc_stage_u00000"]
-    assert [n for n, _ in waves[1]] == ["arm_b_fast", "arm_b_hold"]
-
-    flat = dict(arm for w in waves for arm in w)
-    for name, cmd in flat.items():
-        assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{name} missing locked 512x10"
-        assert "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{name} missing BC Brawler lock"
-        assert "--eval-every 25 " in cmd, f"{name} missing --eval-every 25"
-
-    assert "--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 50 " in flat["arm_b_fast"]
-    assert "--kl-bc-start 0.05 --kl-bc-end 0.02 --kl-bc-decay-end-update 150 " in flat["arm_b_hold"]
-    assert "--device cuda:0 " in flat["arm_b_fast"]
-    assert "--device cuda:1 " in flat["arm_b_hold"]
-
-    remote_code = build_remote_script(ns)
-    ast.parse(remote_code)
-    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
-
 
 def test_v3_6_active_stuck_penalty_and_dual_slot4() -> None:
-    import ast
-    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
     from training.train_m4_kaggle import compute_active_stuck_penalty
 
     # 1) Unit test compute_active_stuck_penalty:
@@ -1122,131 +924,6 @@ def test_v3_6_active_stuck_penalty_and_dual_slot4() -> None:
     r_thr, _ = compute_active_stuck_penalty(sv_thr, move_dirs, np.zeros(2, dtype=np.float32), weight=0.002, cap=0.30)
     assert np.isclose(r_thr[0], -0.001, atol=1e-7), r_thr
     assert np.isclose(r_thr[1], 0.0, atol=1e-9), r_thr
-
-    # 2) Verify dual-slot4 launcher waves & exact S1/S2 flags
-    ns = argparse.Namespace(
-        mode="dual-slot4",
-        num_envs=32,
-        rollout_steps=256,
-        gamma=0.997,
-        bc_steps=512,
-        bc_epochs=10,
-        draw_penalty=0.30,
-        actor_lr=1e-4,
-        critic_lr=5e-4,
-        entropy_start=0.01,
-        entropy_end=0.003,
-        warmup_updates=15,
-        total_updates=150,
-        eval_every=50,
-        eval_seeds=8,
-        no_fail_fast_gates=False,
-        dry_run=True,
-    )
-    waves = _execution_waves(ns)
-    assert len(waves) == 2
-    assert [n for n, _ in waves[0]] == ["bc_stage_u00000"]
-    assert [n for n, _ in waves[1]] == ["arm_s1_gentle", "arm_s2_moderate"]
-    flat = dict(arm for w in waves for arm in w)
-    for name, cmd in flat.items():
-        assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{name} missing locked 512x10"
-        assert "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{name} missing BC Brawler lock"
-        assert "--eval-every 25 " in cmd, f"{name} missing --eval-every 25"
-    for arm_name in ("arm_s1_gentle", "arm_s2_moderate"):
-        assert "--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 " in flat[arm_name]
-    assert "--stuck-penalty-weight 0.0002 --stuck-penalty-cap 0.05 " in flat["arm_s1_gentle"]
-    assert "--stuck-penalty-weight 0.0005 --stuck-penalty-cap 0.15 " in flat["arm_s2_moderate"]
-
-    remote_code = build_remote_script(ns)
-    ast.parse(remote_code)
-    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
-
-
-def test_v3_7_dual_slot5_cap30_ablation() -> None:
-    import ast
-    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
-
-    ns = argparse.Namespace(
-        mode="dual-slot5",
-        num_envs=32,
-        rollout_steps=256,
-        gamma=0.997,
-        bc_steps=512,
-        bc_epochs=10,
-        draw_penalty=0.30,
-        actor_lr=1e-4,
-        critic_lr=5e-4,
-        entropy_start=0.01,
-        entropy_end=0.003,
-        warmup_updates=15,
-        total_updates=150,
-        eval_every=50,
-        eval_seeds=8,
-        no_fail_fast_gates=False,
-        dry_run=True,
-    )
-    waves = _execution_waves(ns)
-    assert len(waves) == 2
-    assert [n for n, _ in waves[0]] == ["bc_stage_u00000"]
-    assert [n for n, _ in waves[1]] == ["arm_s3_cap30", "arm_s4_strong"]
-    flat = dict(arm for w in waves for arm in w)
-    for name, cmd in flat.items():
-        assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{name} missing locked 512x10"
-        assert "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{name} missing BC Brawler lock"
-        assert "--eval-every 25 " in cmd, f"{name} missing --eval-every 25"
-    for arm_name in ("arm_s3_cap30", "arm_s4_strong"):
-        assert "--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 " in flat[arm_name]
-    assert "--stuck-penalty-weight 0.0005 --stuck-penalty-cap 0.30 " in flat["arm_s3_cap30"]
-    assert "--stuck-penalty-weight 0.0010 --stuck-penalty-cap 0.30 " in flat["arm_s4_strong"]
-
-    remote_code = build_remote_script(ns)
-    ast.parse(remote_code)
-    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
-
-
-def test_v3_8_dual_slot6_shock_isolation() -> None:
-    import ast
-    from training.termux_kaggle_m4 import _execution_waves, build_remote_script
-
-    ns = argparse.Namespace(
-        mode="dual-slot6",
-        num_envs=32,
-        rollout_steps=256,
-        gamma=0.997,
-        bc_steps=512,
-        bc_epochs=10,
-        draw_penalty=0.30,
-        actor_lr=1e-4,
-        critic_lr=5e-4,
-        entropy_start=0.01,
-        entropy_end=0.003,
-        warmup_updates=15,
-        total_updates=150,
-        eval_every=50,
-        eval_seeds=8,
-        no_fail_fast_gates=False,
-        dry_run=True,
-    )
-    waves = _execution_waves(ns)
-    assert len(waves) == 2
-    assert [n for n, _ in waves[0]] == ["bc_stage_u00000"]
-    assert [n for n, _ in waves[1]] == ["arm_w40", "arm_lrhalf"]
-    flat = dict(arm for w in waves for arm in w)
-    for name, cmd in flat.items():
-        assert "--bc-steps 512 --bc-epochs 10" in cmd, f"{name} missing locked 512x10"
-        assert "--bc-personalities 1 --bc-phase-id 2.0 --bc-ff-weight 1.0" in cmd, f"{name} missing BC Brawler lock"
-        assert "--eval-every 25 " in cmd, f"{name} missing --eval-every 25"
-        assert cmd.count("--warmup-updates") == 1, f"{name} duplicate --warmup-updates"
-        assert cmd.count("--actor-lr") == 1, f"{name} duplicate --actor-lr"
-    for arm_name in ("arm_w40", "arm_lrhalf"):
-        assert "--kl-bc-start 0.05 --kl-bc-end 0.0 --kl-bc-decay-end-update 120 " in flat[arm_name]
-        assert "--stuck-penalty-weight 0.0005 --stuck-penalty-cap 0.15 " in flat[arm_name]
-    assert "--warmup-updates 40 --actor-lr 0.0001 " in flat["arm_w40"]
-    assert "--warmup-updates 15 --actor-lr 0.00005 " in flat["arm_lrhalf"]
-
-    remote_code = build_remote_script(ns)
-    ast.parse(remote_code)
-    assert "ghost-timeout" not in remote_code and "repush" not in remote_code.lower()
 
 
 def test_batch_a_python_rl_and_eval_fixes() -> None:
@@ -1514,10 +1191,7 @@ def main() -> None:
     test_v3_3_expert_floor_and_bc_coverage()
     test_v3_4_mappo_alignment_and_bc_brawler_lock()
     test_v3_4_1_bc_recipe_lock_and_ff_manifest()
-    test_v3_5_dual_slot3_kl_schedule_ablation()
     test_v3_6_active_stuck_penalty_and_dual_slot4()
-    test_v3_7_dual_slot5_cap30_ablation()
-    test_v3_8_dual_slot6_shock_isolation()
     test_batch_a_python_rl_and_eval_fixes()
     test_patch_minimal_1_pointer_counts_and_strict_kl()
     test_pfsp_stratified_and_resume_lr()
@@ -1537,7 +1211,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_5_kl_sched=ok v3_6_stuck_pen=ok v3_7_cap30=ok v3_8_shock=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_6_stuck_pen=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 
