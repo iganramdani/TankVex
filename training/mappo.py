@@ -78,6 +78,16 @@ class MAPPOConfig:
     critic_ortho_init: bool = False
     grad_accum_full_batch: bool = False
     normalize_advantages: bool = True
+    # v2.0 C2 architecture & training upgrades (all default OFF = exact v1 compatibility)
+    entity_dim: int = 48
+    use_cross_attn: bool = False
+    attn_heads: int = 4
+    entity_layer_norm: bool = False
+    critic_entity_dim: int = 64
+    critic_hidden_dim: int = 128
+    critic_use_attn: bool = False
+    bptt_chunk_len: int = 0
+    fix_value_norm: bool = False
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -129,6 +139,9 @@ class RunningMeanStd:
 
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
         return (x - self.mean) / self.std
+
+    def denormalize(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.std + self.mean
 
     def state_dict(self) -> Dict[str, float]:
         return {"mean": self.mean, "var": self.var, "count": self.count}
@@ -529,6 +542,18 @@ class MAPPOTrainer:
         for pg in self.actor_opt.param_groups:
             pg["lr"] = lr
 
+    def predict_value(
+        self,
+        critic_tokens: torch.Tensor,
+        critic_mask: torch.Tensor,
+        critic_global: torch.Tensor,
+    ) -> torch.Tensor:
+        """Returns value estimate in true return scale (denormalizes when fix_value_norm=True)."""
+        raw = self.critic(critic_tokens, critic_mask, critic_global).squeeze(-1)
+        if self.cfg.fix_value_norm:
+            return self.ret_norm.denormalize(raw)
+        return raw
+
     def update(self, buf: RolloutBuffer, progress_frac: float = 0.0) -> Dict[str, float]:
         self.update_step += 1
         actor_frozen = self.update_step <= self.cfg.critic_warmup_updates
@@ -574,8 +599,12 @@ class MAPPOTrainer:
         dev_ret = torch.as_tensor(buf.returns, device=self.device)
 
         dev_bc_logits: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        use_tbptt = (self.cfg.bptt_chunk_len > 0) and (self.cfg.bptt_chunk_len < t_len_all)
+        dev_h_in_all: Optional[torch.Tensor] = None
         if not actor_frozen:
             dev_h0 = torch.as_tensor(buf.h_in[0], device=self.device)
+            if use_tbptt:
+                dev_h_in_all = torch.as_tensor(buf.h_in, device=self.device)
             dev_dones = torch.as_tensor(buf.dones, device=self.device)
             dev_s_v = torch.as_tensor(buf.self_vec, device=self.device)
             dev_ter = torch.as_tensor(buf.terrain, device=self.device)
@@ -662,7 +691,7 @@ class MAPPOTrainer:
                 pred_val = self.critic(c_tok, c_msk, c_glb).squeeze(-1)
                 ret_norm_t = self.ret_norm.normalize(ret_t)
                 old_val_norm = self.ret_norm.normalize(old_val)
-                pred_norm = self.ret_norm.normalize(pred_val)
+                pred_norm = pred_val if self.cfg.fix_value_norm else self.ret_norm.normalize(pred_val)
                 v_loss_unclipped = (pred_norm - ret_norm_t) ** 2
 
                 if self.cfg.value_clip_eps > 0.0:
@@ -745,9 +774,84 @@ class MAPPOTrainer:
                     alive = dev_alive.index_select(1, e_idx_t)
                     adv = dev_adv.index_select(1, e_idx_t).unsqueeze(-1)
 
-                m_lg, s_lg, t_lg, f_lg, _ = self.actor.forward_sequence(
-                    s_v, ter, a_t, a_m, e_t, e_m, g_v, h0, dones_t
-                )
+                if use_tbptt and dev_h_in_all is not None:
+                    chunk_len = int(self.cfg.bptt_chunk_len)
+                    if t_len % chunk_len == 0:
+                        n_chunks = t_len // chunk_len
+                        c_starts = torch.arange(0, t_len, chunk_len, device=self.device)
+                        if is_full:
+                            h0_c = dev_h_in_all.index_select(0, c_starts).reshape(
+                                n_chunks * b_agents, buf.hidden_dim
+                            )
+                        else:
+                            assert e_idx_t is not None
+                            h0_c = (
+                                dev_h_in_all.index_select(0, c_starts)
+                                .index_select(1, e_idx_t)
+                                .reshape(n_chunks * b_agents, buf.hidden_dim)
+                            )
+                        nb = n_chunks * b_agents
+                        def _chunkify(x: torch.Tensor) -> torch.Tensor:
+                            return (
+                                x.reshape(n_chunks, chunk_len, b_agents, *x.shape[2:])
+                                .transpose(0, 1)
+                                .reshape(chunk_len, nb, *x.shape[2:])
+                            )
+                        cm, cs, ct, cf_l, _ = self.actor.forward_sequence(
+                            _chunkify(s_v),
+                            _chunkify(ter),
+                            _chunkify(a_t),
+                            _chunkify(a_m),
+                            _chunkify(e_t),
+                            _chunkify(e_m),
+                            _chunkify(g_v),
+                            h0_c,
+                            _chunkify(dones_t),
+                        )
+                        def _unchunkify(x: torch.Tensor) -> torch.Tensor:
+                            return (
+                                x.reshape(chunk_len, n_chunks, b_agents, -1)
+                                .transpose(0, 1)
+                                .reshape(t_len, b_agents, -1)
+                            )
+                        m_lg = _unchunkify(cm)
+                        s_lg = _unchunkify(cs)
+                        t_lg = _unchunkify(ct)
+                        f_lg = _unchunkify(cf_l)
+                    else:
+                        h_mb = (
+                            dev_h_in_all.reshape(t_len, b_agents, buf.hidden_dim)
+                            if is_full
+                            else dev_h_in_all.index_select(1, e_idx_t).reshape(
+                                t_len, b_agents, buf.hidden_dim
+                            )
+                        )
+                        ms, ss, ts, fs = [], [], [], []
+                        for t0 in range(0, t_len, chunk_len):
+                            t1 = min(t0 + chunk_len, t_len)
+                            cm, cs, ct, cf_l, _ = self.actor.forward_sequence(
+                                s_v[t0:t1],
+                                ter[t0:t1],
+                                a_t[t0:t1],
+                                a_m[t0:t1],
+                                e_t[t0:t1],
+                                e_m[t0:t1],
+                                g_v[t0:t1],
+                                h_mb[t0],
+                                dones_t[t0:t1],
+                            )
+                            ms.append(cm)
+                            ss.append(cs)
+                            ts.append(ct)
+                            fs.append(cf_l)
+                        m_lg = torch.cat(ms, dim=0)
+                        s_lg = torch.cat(ss, dim=0)
+                        t_lg = torch.cat(ts, dim=0)
+                        f_lg = torch.cat(fs, dim=0)
+                else:
+                    m_lg, s_lg, t_lg, f_lg, _ = self.actor.forward_sequence(
+                        s_v, ter, a_t, a_m, e_t, e_m, g_v, h0, dones_t
+                    )
                 flat_logits = (
                     m_lg.reshape(t_len * b_agents, -1),
                     s_lg.reshape(t_len * b_agents, -1),

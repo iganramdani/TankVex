@@ -1,4 +1,4 @@
-"""TankVex M3 ONNX Export & Batch-20 CPU Latency Benchmark (Helio G85 Contract).
+"""TankVex M3/v2 ONNX Export & Batch-20 CPU Latency Benchmark (Helio G85 Contract).
 
 Exports the fog-safe `TankActorNet` (NEVER the centralized critic) to ONNX with
 explicit recurrent state I/O (`h_in` -> `h_out`), validates PyTorch vs ONNX Runtime
@@ -33,6 +33,7 @@ from training.models import (
     TERRAIN_DIM,
     TankActorNet,
     count_parameters,
+    infer_actor_kwargs_from_state_dict,
 )
 
 
@@ -71,20 +72,35 @@ def export_and_benchmark(
     warmup: int = 30,
     actor: Optional[TankActorNet] = None,
     checkpoint_path: Optional[Path] = None,
+    entity_dim: int = 48,
+    use_cross_attn: bool = False,
+    attn_heads: int = 4,
+    entity_layer_norm: bool = False,
 ) -> Dict[str, float]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if actor is not None:
-        export_actor = TankActorNet(hidden_dim=hidden_dim).eval()
+        arch = actor.arch_kwargs()
+        export_actor = TankActorNet(**arch).eval()
         export_actor.load_state_dict({k: v.detach().cpu() for k, v in actor.state_dict().items()})
+        hidden_dim = int(arch["hidden_dim"])
+    elif checkpoint_path is not None:
+        ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+        if isinstance(ckpt, dict):
+            sd = ckpt.get("actor", ckpt.get("actor_state_dict", ckpt))
+        else:
+            sd = ckpt
+        arch = infer_actor_kwargs_from_state_dict(sd)
+        export_actor = TankActorNet(**arch).eval()
+        export_actor.load_state_dict(sd)
+        hidden_dim = int(arch["hidden_dim"])
     else:
-        export_actor = TankActorNet(hidden_dim=hidden_dim).eval()
-        if checkpoint_path is not None:
-            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
-            if isinstance(ckpt, dict):
-                sd = ckpt.get("actor", ckpt.get("actor_state_dict", ckpt))
-            else:
-                sd = ckpt
-            export_actor.load_state_dict(sd)
+        export_actor = TankActorNet(
+            entity_dim=entity_dim,
+            hidden_dim=hidden_dim,
+            use_cross_attn=use_cross_attn,
+            attn_heads=attn_heads,
+            entity_layer_norm=entity_layer_norm,
+        ).eval()
     actor = export_actor
     params = count_parameters(actor)
     dummy = make_dummy_inputs(batch_size=batch_size, hidden_dim=hidden_dim)
@@ -179,6 +195,10 @@ def main() -> None:
     )
     parser.add_argument("--batch", type=int, default=20)
     parser.add_argument("--hidden", type=int, default=128)
+    parser.add_argument("--entity-dim", type=int, default=48)
+    parser.add_argument("--use-cross-attn", action="store_true")
+    parser.add_argument("--attn-heads", type=int, default=4)
+    parser.add_argument("--entity-layer-norm", action="store_true")
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument("--checkpoint", type=Path, default=None)
     args = parser.parse_args()
@@ -188,6 +208,10 @@ def main() -> None:
         hidden_dim=args.hidden,
         iters=args.iters,
         checkpoint_path=args.checkpoint,
+        entity_dim=args.entity_dim,
+        use_cross_attn=args.use_cross_attn,
+        attn_heads=args.attn_heads,
+        entity_layer_norm=args.entity_layer_norm,
     )
 
 

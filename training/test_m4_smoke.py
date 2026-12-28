@@ -1207,6 +1207,153 @@ def test_post_screen_ranking_and_cli() -> None:
     assert [r["ckpt_id"] for r in top2] == ["u24", "u36"], top2
     assert rank_screen_candidates(recs, warmup_updates=12, top_k=0) == []
 
+
+def test_v2_c2_arch_tbptt_valuenorm_and_mixed_league() -> None:
+    """Catching tests for TankVex v2.0 C2 (GRU 256 + e64 + LayerNorm + 4H CrossAttn + Critic 256 Attn + TBPTT + ValueNorm)."""
+    from training.models import (
+        ACTION_MASK_DIM,
+        ALLY_TOKEN_DIM,
+        CRITIC_TOKEN_DIM,
+        ENEMY_TOKEN_DIM,
+        GLOBAL_DIM,
+        MAX_ALLY_SLOTS,
+        MAX_ENEMY_SLOTS,
+        SELF_DIM,
+        TERRAIN_DIM,
+    )
+    from training.train_m4_kaggle import LeagueLitePool
+
+    torch.manual_seed(123)
+    actor = TankActorNet(
+        entity_dim=64,
+        hidden_dim=256,
+        use_cross_attn=True,
+        attn_heads=4,
+        entity_layer_norm=True,
+    )
+    critic = TankCentralCriticNet(
+        entity_dim=64,
+        hidden_dim=256,
+        use_attn=True,
+        attn_heads=4,
+    )
+    actor.eval()
+
+    # 1. Sequence parity + 0-ally/0-enemy/dead-tank zero-NaN guard
+    t_len, batch = 8, 4
+    sv = torch.randn(t_len, batch, SELF_DIM)
+    sv[:, :, 11] = 1.0
+    sv[:, :, 12] = 0.0
+    sv[4:, 2, 11] = 0.0
+    ter = torch.rand(t_len, batch, TERRAIN_DIM)
+    at = torch.randn(t_len, batch, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM)
+    am = torch.ones(t_len, batch, MAX_ALLY_SLOTS)
+    am[2, 1, :] = 0.0
+    et = torch.randn(t_len, batch, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)
+    em = torch.ones(t_len, batch, MAX_ENEMY_SLOTS)
+    em[3, 0, :] = 0.0
+    gv = torch.randn(t_len, batch, GLOBAL_DIM)
+    dones = torch.zeros(t_len, batch)
+    dones[4, :] = 1.0
+    h0 = torch.randn(batch, 256)
+
+    with torch.no_grad():
+        ms, ss, ts, fs, h_seq = actor.forward_sequence(sv, ter, at, am, et, em, gv, h0, dones)
+        h = h0.clone()
+        m_list, t_list = [], []
+        for t in range(t_len):
+            if t > 0:
+                h = h * (1.0 - dones[t - 1]).unsqueeze(-1)
+            m, _, tg, _, h = actor(sv[t], ter[t], at[t], am[t], et[t], em[t], gv[t], h)
+            m_list.append(m)
+            t_list.append(tg)
+        assert (ms - torch.stack(m_list)).abs().max().item() < 1e-5
+        assert (ts - torch.stack(t_list)).abs().max().item() < 1e-5
+        assert (h_seq - h).abs().max().item() < 1e-5
+        assert h_seq[2].abs().max().item() == 0.0
+
+    # 2. Mixed-arch LeagueLitePool (v1 H=128 + v2 C2 H=256) via from_state_dict
+    v1_actor = TankActorNet(hidden_dim=128)
+    v1_reloaded = TankActorNet.from_state_dict(v1_actor.state_dict())
+    v2_reloaded = TankActorNet.from_state_dict(actor.state_dict())
+    assert v1_reloaded.hidden_dim == 128 and not v1_reloaded.use_cross_attn
+    assert v2_reloaded.hidden_dim == 256 and v2_reloaded.use_cross_attn and v2_reloaded.entity_layer_norm
+    pool = LeagueLitePool(num_envs=8, initial_actor=v1_reloaded, device=torch.device("cpu"))
+    pool.add_snapshot(v2_reloaded)
+    assert pool.snapshots[0].hidden_dim == 128 and pool.snapshots[1].hidden_dim == 256
+
+    # 3. Truncated BPTT (divisible=16 & non-divisible=14) + fix_value_norm=True
+    for r_steps in (16, 14):
+        cfg = MAPPOConfig(
+            num_envs=4,
+            rollout_steps=r_steps,
+            n_per_team=2,
+            ppo_epochs=2,
+            num_minibatches=2,
+            critic_warmup_updates=0,
+            hidden_dim=256,
+            entity_dim=64,
+            use_cross_attn=True,
+            attn_heads=4,
+            entity_layer_norm=True,
+            critic_entity_dim=64,
+            critic_hidden_dim=256,
+            critic_use_attn=True,
+            bptt_chunk_len=8,
+            fix_value_norm=True,
+            normalize_advantages=False,
+            critic_ortho_init=True,
+        )
+        tr = MAPPOTrainer(
+            TankActorNet(entity_dim=64, hidden_dim=256, use_cross_attn=True, attn_heads=4, entity_layer_norm=True),
+            TankCentralCriticNet(entity_dim=64, hidden_dim=256, use_attn=True, attn_heads=4),
+            cfg,
+            torch.device("cpu"),
+        )
+        buf = RolloutBuffer(r_steps, 4, 2, 256)
+        rng = np.random.default_rng(11)
+        for t in range(r_steps):
+            sv_np = rng.standard_normal((4, 2, SELF_DIM)).astype(np.float32)
+            sv_np[:, :, 11] = 1.0
+            sv_np[:, :, 12] = 0.0
+            buf.add(
+                self_vec=sv_np,
+                terrain=rng.random((4, 2, TERRAIN_DIM)).astype(np.float32),
+                ally_tokens=rng.standard_normal((4, 2, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM)).astype(np.float32),
+                ally_mask=np.ones((4, 2, MAX_ALLY_SLOTS), dtype=np.float32),
+                enemy_tokens=rng.standard_normal((4, 2, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)).astype(np.float32),
+                enemy_mask=np.ones((4, 2, MAX_ENEMY_SLOTS), dtype=np.float32),
+                global_vec=rng.standard_normal((4, 2, GLOBAL_DIM)).astype(np.float32),
+                action_masks=np.ones((4, 2, ACTION_MASK_DIM), dtype=np.float32),
+                h_in=rng.standard_normal((4, 2, 256)).astype(np.float32) * 0.1,
+                critic_tokens=rng.standard_normal((4, 20, CRITIC_TOKEN_DIM)).astype(np.float32),
+                critic_mask=np.ones((4, 20), dtype=np.float32),
+                critic_global=rng.standard_normal((4, GLOBAL_DIM)).astype(np.float32),
+                actions=np.zeros((4, 2, 4), dtype=np.int64),
+                logp=np.full((4, 2), -2.0, dtype=np.float32),
+                r_win=np.full((4,), 10.0, dtype=np.float32),
+                r_hp=np.zeros((4,), dtype=np.float32),
+                r_ff=np.zeros((4,), dtype=np.float32),
+                values=np.full((4,), 50.0, dtype=np.float32),
+                dones=(np.ones((4,), dtype=np.float32) if t == 7 else np.zeros((4,), dtype=np.float32)),
+            )
+        buf.compute_gae(np.full((4,), 50.0, dtype=np.float32), cfg.gamma, cfg.gae_lambda)
+        stats = tr.update(buf, progress_frac=0.1)
+        assert np.isfinite(stats["policy_loss"]) and np.isfinite(stats["value_loss"])
+        assert stats["actor_grad_norm"] > 0.0 and stats["critic_grad_norm"] > 0.0
+        with torch.no_grad():
+            raw_v = tr.critic(
+                torch.as_tensor(buf.critic_tokens[0]),
+                torch.as_tensor(buf.critic_mask[0]),
+                torch.as_tensor(buf.critic_global[0]),
+            ).squeeze(-1)
+            denorm_v = tr.predict_value(
+                torch.as_tensor(buf.critic_tokens[0]),
+                torch.as_tensor(buf.critic_mask[0]),
+                torch.as_tensor(buf.critic_global[0]),
+            )
+            assert (denorm_v - (raw_v * tr.ret_norm.std + tr.ret_norm.mean)).abs().max().item() < 1e-4
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1233,6 +1380,7 @@ def main() -> None:
     test_pfsp_stratified_and_resume_lr()
     test_league_lite_pool_and_dual_team_slots()
     test_post_screen_ranking_and_cli()
+    test_v2_c2_arch_tbptt_valuenorm_and_mixed_league()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1248,7 +1396,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_6_stuck_pen=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_6_stuck_pen=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok v2_c2=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

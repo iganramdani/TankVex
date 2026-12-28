@@ -545,7 +545,7 @@ class LeagueLitePool:
         self.pool_games = 0
 
     def add_snapshot(self, actor: TankActorNet) -> None:
-        snap = TankActorNet(hidden_dim=actor.hidden_dim).to(self.device)
+        snap = TankActorNet(**actor.arch_kwargs()).to(self.device)
         snap.load_state_dict({k: v.detach().clone() for k, v in actor.state_dict().items()})
         snap.eval()
         for p in snap.parameters():
@@ -638,9 +638,8 @@ def run_and_register_gauntlet(
     if rule_bot_personalities is None:
         champ_path = registry.latest_champion_weights()
         if champ_path is not None:
-            prev_champ = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
             c_state = torch.load(str(champ_path), map_location=device, weights_only=False)
-            prev_champ.load_state_dict(c_state["actor"])
+            prev_champ = TankActorNet.from_state_dict(c_state["actor"]).to(device)
 
     eval_det = not bool(getattr(args, "eval_stochastic", False))
     eval_ph = float(getattr(args, "eval_phase_id", 2.0))
@@ -750,13 +749,34 @@ def train_m4(args: argparse.Namespace) -> None:
         kl_bc_start=args.kl_bc_start,
         kl_bc_end=args.kl_bc_end,
         kl_bc_decay_end_update=args.kl_bc_decay_end_update,
+        hidden_dim=args.hidden_dim,
         critic_ortho_init=args.critic_ortho_init,
         grad_accum_full_batch=args.grad_accum_full_batch,
         normalize_advantages=not bool(args.no_adv_norm),
+        entity_dim=args.entity_dim,
+        use_cross_attn=args.use_cross_attn,
+        attn_heads=args.attn_heads,
+        entity_layer_norm=args.entity_layer_norm,
+        critic_entity_dim=args.critic_entity_dim,
+        critic_hidden_dim=args.critic_hidden_dim,
+        critic_use_attn=args.critic_use_attn,
+        bptt_chunk_len=args.bptt_chunk_len,
+        fix_value_norm=args.fix_value_norm,
     )
 
-    actor = TankActorNet(hidden_dim=cfg.hidden_dim)
-    critic = TankCentralCriticNet(hidden_dim=cfg.hidden_dim)
+    actor = TankActorNet(
+        entity_dim=cfg.entity_dim,
+        hidden_dim=cfg.hidden_dim,
+        use_cross_attn=cfg.use_cross_attn,
+        attn_heads=cfg.attn_heads,
+        entity_layer_norm=cfg.entity_layer_norm,
+    )
+    critic = TankCentralCriticNet(
+        entity_dim=cfg.critic_entity_dim,
+        hidden_dim=cfg.critic_hidden_dim,
+        use_attn=cfg.critic_use_attn,
+        attn_heads=cfg.attn_heads,
+    )
     trainer = MAPPOTrainer(actor, critic, cfg, device)
 
     if args.resume is not None:
@@ -947,8 +967,7 @@ def train_m4(args: argparse.Namespace) -> None:
             for si_idx, sp in enumerate(snap_paths):
                 snap_ckpt = torch.load(sp, map_location=device, weights_only=False)
                 snap_state = snap_ckpt["actor"] if isinstance(snap_ckpt, dict) and "actor" in snap_ckpt else snap_ckpt
-                s_actor = copy.deepcopy(trainer.actor).to(device)
-                s_actor.load_state_dict(snap_state)
+                s_actor = TankActorNet.from_state_dict(snap_state).to(device)
                 s_actor.eval()
                 if si_idx == 0:
                     league_init_actor = s_actor
@@ -975,6 +994,12 @@ def train_m4(args: argparse.Namespace) -> None:
                 league.add_snapshot(ea)
             for ei in range(cfg.num_envs):
                 league.env_snap_idx[ei] = ei % len(league.snapshots)
+        if league is not None:
+            opp_h_max = max([cfg.hidden_dim] + [s.hidden_dim for s in league.snapshots])
+            if opp_h_max > opp_h_state.shape[-1]:
+                opp_h_state = torch.zeros(
+                    (cfg.num_envs, cfg.n_per_team, opp_h_max), dtype=torch.float32, device=device
+                )
 
         t_start = time.perf_counter()
         ep_stuck_pen_acc = np.zeros(cfg.num_envs, dtype=np.float32)
@@ -1034,7 +1059,7 @@ def train_m4(args: argparse.Namespace) -> None:
                         }
                         se_t_idx = torch.as_tensor(se_idx, dtype=torch.long, device=device)
                         h_flat = torch.cat(
-                            [h_state.reshape(b_agents, cfg.hidden_dim), opp_h_state.index_select(0, se_t_idx).reshape(n_self_agents, cfg.hidden_dim)],
+                            [h_state.reshape(b_agents, cfg.hidden_dim), opp_h_state.index_select(0, se_t_idx)[..., :cfg.hidden_dim].reshape(n_self_agents, cfg.hidden_dim)],
                             dim=0,
                         )
                         act_all_t, logp_all_t, _, h_all_next = sample_masked_actions(
@@ -1044,7 +1069,7 @@ def train_m4(args: argparse.Namespace) -> None:
                         logp_t = logp_all_t[:b_agents]
                         h_next = h_all_next[:b_agents]
                         self_opp_act_np = act_all_t[b_agents:].cpu().numpy().reshape(len(self_opp_envs), cfg.n_per_team, 4).astype(np.uint8)
-                        opp_h_state.index_copy_(0, se_t_idx, h_all_next[b_agents:].reshape(len(self_opp_envs), cfg.n_per_team, cfg.hidden_dim).clone())
+                        opp_h_state[se_t_idx, :, :cfg.hidden_dim] = h_all_next[b_agents:].reshape(len(self_opp_envs), cfg.n_per_team, cfg.hidden_dim).clone()
                     else:
                         flat_obs = {
                             "self_vec": torch.as_tensor(s_vec, device=device).reshape(b_agents, -1),
@@ -1068,11 +1093,11 @@ def train_m4(args: argparse.Namespace) -> None:
                         )
                         self_opp_act_np = None
 
-                    val_t = trainer.critic(
+                    val_t = trainer.predict_value(
                         torch.as_tensor(c_tok, device=device),
                         torch.as_tensor(c_msk, device=device),
                         torch.as_tensor(c_glb, device=device),
-                    ).squeeze(-1)
+                    )
 
                     frozen_opp_acts: Dict[int, np.ndarray] = {}
                     if frozen_groups and league is not None:
@@ -1094,11 +1119,12 @@ def train_m4(args: argparse.Namespace) -> None:
                                 "action_masks": torch.as_tensor(fact_m, device=device).reshape(bf, -1),
                             }
                             fe_t_idx = torch.as_tensor(fe_idx, dtype=torch.long, device=device)
-                            f_h_in = opp_h_state.index_select(0, fe_t_idx).reshape(bf, cfg.hidden_dim)
+                            snap_h = league.snapshots[si].hidden_dim
+                            f_h_in = opp_h_state.index_select(0, fe_t_idx)[..., :snap_h].reshape(bf, snap_h)
                             f_act_t, _, _, f_h_next = sample_masked_actions(
                                 league.snapshots[si], f_obs, f_h_in, deterministic=False
                             )
-                            opp_h_state.index_copy_(0, fe_t_idx, f_h_next.reshape(len(e_list), cfg.n_per_team, cfg.hidden_dim).clone())
+                            opp_h_state[fe_t_idx, :, :snap_h] = f_h_next.reshape(len(e_list), cfg.n_per_team, snap_h).clone()
                             f_act_np = f_act_t.cpu().numpy().reshape(len(e_list), cfg.n_per_team, 4).astype(np.uint8)
                             for pos, ei in enumerate(e_list):
                                 frozen_opp_acts[ei] = f_act_np[pos]
@@ -1227,14 +1253,13 @@ def train_m4(args: argparse.Namespace) -> None:
                     obs["critic_tokens"], last_c_msk, env_teams
                 )
                 last_val = (
-                    trainer.critic(
+                    trainer.predict_value(
                         torch.as_tensor(last_c_tok, device=device),
                         torch.as_tensor(last_c_msk, dtype=torch.float32, device=device),
                         torch.as_tensor(
                             obs["global_vec"][env_idx_1d, my_rep_slot], device=device
                         ),
                     )
-                    .squeeze(-1)
                     .cpu()
                     .numpy()
                 )
@@ -1376,8 +1401,7 @@ def train_m4(args: argparse.Namespace) -> None:
                     print(f"SCREEN_2SIDE_SKIP missing={w_path}", flush=True)
                     continue
                 sd = torch.load(str(w_path), map_location=device, weights_only=False)
-                cand_actor = TankActorNet(hidden_dim=cfg.hidden_dim).to(device)
-                cand_actor.load_state_dict(sd["actor"] if "actor" in sd else sd)
+                cand_actor = TankActorNet.from_state_dict(sd["actor"] if "actor" in sd else sd).to(device)
                 t_s = time.perf_counter()
                 m_sc = run_batched_two_sided_screen(
                     cand_actor,
@@ -1513,7 +1537,7 @@ def run_batched_two_sided_screen(
 
         h_dim = int(actor.hidden_dim)
         h_a = torch.zeros((n_envs, n_per_team, h_dim), dtype=torch.float32, device=device)
-        h_o = torch.zeros((n_envs, n_per_team, h_dim), dtype=torch.float32, device=device)
+        h_o = torch.zeros((n_envs, n_per_team, int(opp.hidden_dim)), dtype=torch.float32, device=device)
         done_mask = np.zeros(n_envs, dtype=bool)
         results: List[Optional[Dict[str, Any]]] = [None] * n_envs
         ep_shots = np.zeros(n_envs, dtype=np.int64)
@@ -1542,12 +1566,12 @@ def run_batched_two_sided_screen(
                             "global_vec": torch.as_tensor(gv, device=device).reshape(b_a, -1),
                             "action_masks": torch.as_tensor(actm, device=device).reshape(b_a, -1),
                         },
-                        h_in.reshape(b_a, h_dim),
+                        h_in.reshape(b_a, int(net.hidden_dim)),
                         deterministic=True,
                     )
                 return (
                     a_t.cpu().numpy().reshape(n_act, n_per_team, 4).astype(np.uint8),
-                    h_next.reshape(n_act, n_per_team, h_dim).clone(),
+                    h_next.reshape(n_act, n_per_team, int(net.hidden_dim)).clone(),
                 )
 
             if is_mirror:
@@ -1668,6 +1692,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--critic-ortho-init", action="store_true")
     p.add_argument("--grad-accum-full-batch", action="store_true")
     p.add_argument("--no-adv-norm", action="store_true")
+    # v2.0 C2 architecture & training upgrade flags (all default to exact v1 contract)
+    p.add_argument("--hidden-dim", type=int, default=128)
+    p.add_argument("--entity-dim", type=int, default=48)
+    p.add_argument("--use-cross-attn", action="store_true")
+    p.add_argument("--attn-heads", type=int, default=4)
+    p.add_argument("--entity-layer-norm", action="store_true")
+    p.add_argument("--critic-entity-dim", type=int, default=64)
+    p.add_argument("--critic-hidden-dim", type=int, default=128)
+    p.add_argument("--critic-use-attn", action="store_true")
+    p.add_argument("--bptt-chunk-len", type=int, default=0)
+    p.add_argument("--fix-value-norm", action="store_true")
     # v3.1 decoupled BC artifact + 3-stage fail-fast gates
     p.add_argument("--bc-only", action="store_true")
     p.add_argument("--save-bc-ckpt", type=str, default=None)
