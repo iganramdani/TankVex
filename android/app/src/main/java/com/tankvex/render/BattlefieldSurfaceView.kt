@@ -38,7 +38,7 @@ class BattlefieldSurfaceView(
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                renderer.camZoom = (renderer.camZoom * detector.scaleFactor).coerceIn(0.65f, 8.0f)
+                renderer.camZoom = (renderer.camZoom * detector.scaleFactor).coerceIn(0.65f, 14.0f)
                 return true
             }
 

@@ -1,5 +1,10 @@
 package com.tankvex.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,13 +20,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,6 +40,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -37,8 +49,10 @@ import com.tankvex.render.BrushTool
 import com.tankvex.render.HudTelemetry
 
 private val HudBg = Color(0xCC181C18)
+private val HudBgGhost = Color(0x77181C18)
 private val HudBorder = Color(0xFF4A5448)
 private val HudActive = Color(0xFFE6A832)
+private val HudAiActive = Color(0xFF6AD48A)
 private val BlueTeamColor = Color(0xFF5EA8FA)
 private val RedTeamColor = Color(0xFFF06A5A)
 
@@ -50,180 +64,299 @@ fun SandboxHud(
     activeBrush: BrushTool,
     brushRadiusMm: Int,
     nPerTeam: Int,
+    mapSizeMm: Int,
     onnxReady: Boolean,
+    useOnnxAi: Boolean,
     onTogglePause: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSelectBrush: (BrushTool) -> Unit,
     onBrushRadiusChange: (Int) -> Unit,
     onResetProcedural: () -> Unit,
-    onToggleTeamSize: () -> Unit,
+    onSelectTeamSize: (Int) -> Unit,
+    onSelectMapSize: (Int) -> Unit,
+    onToggleAiMode: () -> Unit,
 ) {
-    Box(modifier = Modifier.fillMaxSize().padding(10.dp)) {
-        // Compact Top Battle Counter Bar
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .clip(RoundedCornerShape(8.dp))
-                .background(HudBg)
-                .border(1.5.dp, HudBorder, RoundedCornerShape(8.dp))
-                .padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text(
-                text = "BLUE ${telemetry.blueAlive}",
-                color = BlueTeamColor,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-            )
-            Text(
-                text = "VS",
-                color = Color(0xFFB8C0B4),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-            )
-            Text(
-                text = "RED ${telemetry.redAlive}",
-                color = RedTeamColor,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-            )
-            val mins = telemetry.matchSeconds / 60
-            val secs = telemetry.matchSeconds % 60
-            Text(
-                text = "%02d:%02d".format(mins, secs),
-                color = Color(0xFFECEFE8),
-                fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-            Text(
-                text = "${telemetry.fps} FPS",
-                color = Color(0xFF9BE07A),
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-            Text(
-                text = if (onnxReady) "AI:ONNX" else "AI:BOT",
-                color = Color(0xFFE6C87A),
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-        }
+    var hudVisible by remember { mutableStateOf(true) }
+    var setupExpanded by remember { mutableStateOf(false) }
 
-        // Bottom WorldBox-Style Sandbox Toolbar
-        Column(
-            modifier = Modifier.align(Alignment.BottomCenter),
-            horizontalAlignment = Alignment.CenterHorizontally,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .systemBarsPadding()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        // Top-Left Compact Battle Status Bar (fits cleanly in narrow portrait width)
+        AnimatedVisibility(
+            visible = hudVisible,
+            enter = fadeIn() + slideInVertically(initialOffsetY = { -it }),
+            exit = fadeOut() + slideOutVertically(targetOffsetY = { -it }),
+            modifier = Modifier.align(Alignment.TopStart),
         ) {
-            if (activeBrush != BrushTool.PAN) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(HudBg)
-                        .border(1.dp, HudBorder, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "BRUSH ${brushRadiusMm / 1000}m",
-                        color = Color(0xFFE6E8E0),
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Slider(
-                        value = brushRadiusMm.toFloat(),
-                        onValueChange = { onBrushRadiusChange(it.toInt()) },
-                        valueRange = 15_000f..80_000f,
-                        modifier = Modifier.width(140.dp).height(28.dp),
-                        colors = SliderDefaults.colors(
-                            thumbColor = HudActive,
-                            activeTrackColor = HudActive,
-                        ),
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-            }
-
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(HudBg)
-                    .border(1.5.dp, HudBorder, RoundedCornerShape(10.dp))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .border(1.5.dp, HudBorder, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // Play / Pause
-                ToolbarChip(
-                    label = if (paused) "PLAY" else "PAUSE",
-                    selected = !paused,
-                    onClick = onTogglePause,
-                ) {
-                    PixelPlayPauseIcon(paused = paused)
+                Text(
+                    text = "B ${telemetry.blueAlive}",
+                    color = BlueTeamColor,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = "vs",
+                    color = Color(0xFF9EA89C),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = "R ${telemetry.redAlive}",
+                    color = RedTeamColor,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                val mins = telemetry.matchSeconds / 60
+                val secs = telemetry.matchSeconds % 60
+                Text(
+                    text = "%02d:%02d".format(mins, secs),
+                    color = Color(0xFFECEFE8),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = "${telemetry.fps}fps",
+                    color = Color(0xFF9BE07A),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                val aiLabel = if (useOnnxAi && onnxReady) "AI:NN" else "AI:BOT"
+                Text(
+                    text = aiLabel,
+                    color = if (useOnnxAi && onnxReady) HudAiActive else Color(0xFFE6C87A),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+
+        // Top-Right Always-Accessible Hide/Show HUD Toggle Button
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (hudVisible) HudBg else HudBgGhost)
+                .border(1.2.dp, HudBorder, RoundedCornerShape(8.dp))
+                .clickable { hudVisible = !hudVisible }
+                .padding(horizontal = 9.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            PixelEyeIcon(visible = hudVisible)
+        }
+
+        // Bottom WorldBox-Style Portrait Sandbox Dock + Collapsible Popovers
+        AnimatedVisibility(
+            visible = hudVisible,
+            enter = fadeIn() + slideInVertically(initialOffsetY = { it }),
+            exit = fadeOut() + slideOutVertically(targetOffsetY = { it }),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                // Collapsible Battle Setup Popover (Teams 10v10..50v50 & Map 1.5km..3.5km)
+                if (setupExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(HudBg)
+                            .border(1.2.dp, HudBorder, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        ) {
+                            Text(
+                                text = "ARMY",
+                                color = Color(0xFFB4BEB0),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            val teamPresets = listOf(10, 20, 30, 50)
+                            for (n in teamPresets) {
+                                CompactTextChip(
+                                    text = "${n}v${n}",
+                                    selected = nPerTeam == n,
+                                    onClick = { onSelectTeamSize(n) },
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        ) {
+                            Text(
+                                text = "MAP ",
+                                color = Color(0xFFB4BEB0),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            val mapPresets = listOf(
+                                1_500_000 to "1.5km",
+                                2_500_000 to "2.5km",
+                                3_500_000 to "3.5km",
+                            )
+                            for ((mm, label) in mapPresets) {
+                                CompactTextChip(
+                                    text = label,
+                                    selected = mapSizeMm == mm,
+                                    onClick = { onSelectMapSize(mm) },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
                 }
 
-                // Speed selector (0.5x, 1x, 2x, 5x)
-                val speeds = listOf(0.5f, 1.0f, 2.0f, 5.0f)
-                for (sp in speeds) {
-                    val lbl = if (sp == 0.5f) "0.5x" else "${sp.toInt()}x"
-                    ToolbarChip(
-                        label = lbl,
-                        selected = speed == sp,
-                        onClick = { onSelectSpeed(sp) },
+                // Collapsible Brush Radius Popover when painting terrain
+                if (activeBrush != BrushTool.PAN) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(HudBg)
+                            .border(1.dp, HudBorder, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = lbl,
-                            color = if (speed == sp) Color(0xFF141814) else Color(0xFFEAECE6),
+                            text = "SIZE ${brushRadiusMm / 1000}m",
+                            color = Color(0xFFE6E8E0),
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Slider(
+                            value = brushRadiusMm.toFloat(),
+                            onValueChange = { onBrushRadiusChange(it.toInt()) },
+                            valueRange = 15_000f..100_000f,
+                            modifier = Modifier.width(150.dp).height(28.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = HudActive,
+                                activeTrackColor = HudActive,
+                            ),
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
                 }
 
-                Spacer(Modifier.width(4.dp))
-
-                // Terrain Brushes
-                for (tool in BrushTool.entries) {
-                    ToolbarChip(
-                        label = tool.label,
-                        selected = activeBrush == tool,
-                        onClick = { onSelectBrush(tool) },
+                // Main Horizontally Scrollable WorldBox-Style Portrait Dock
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(HudBg)
+                        .border(1.5.dp, HudBorder, RoundedCornerShape(10.dp))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // Play / Pause
+                    IconToolbarChip(
+                        label = if (paused) "PLAY" else "PAUSE",
+                        selected = !paused,
+                        onClick = onTogglePause,
                     ) {
-                        PixelBrushIcon(tool = tool)
+                        PixelPlayPauseIcon(paused = paused)
                     }
-                }
 
-                Spacer(Modifier.width(4.dp))
+                    // Speed selector (single-line chips, zero duplicate text)
+                    val speeds = listOf(0.5f, 1.0f, 2.0f, 5.0f)
+                    for (sp in speeds) {
+                        val lbl = if (sp == 0.5f) "0.5x" else "${sp.toInt()}x"
+                        CompactTextChip(
+                            text = lbl,
+                            selected = speed == sp,
+                            onClick = { onSelectSpeed(sp) },
+                        )
+                    }
 
-                // Team size toggle (10v10 / 20v20)
-                ToolbarChip(
-                    label = "${nPerTeam}v${nPerTeam}",
-                    selected = nPerTeam == 20,
-                    onClick = onToggleTeamSize,
-                ) {
-                    Text(
-                        text = "${nPerTeam}v${nPerTeam}",
-                        color = if (nPerTeam == 20) Color(0xFF141814) else Color(0xFFEAECE6),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
+                    DockDivider()
+
+                    // Terrain Brushes
+                    for (tool in BrushTool.entries) {
+                        IconToolbarChip(
+                            label = tool.label,
+                            selected = activeBrush == tool,
+                            onClick = { onSelectBrush(tool) },
+                        ) {
+                            PixelBrushIcon(tool = tool)
+                        }
+                    }
+
+                    DockDivider()
+
+                    // Battle Setup Popover Toggle (shows current Army & Map preset)
+                    val mapKmLabel = when {
+                        mapSizeMm >= 3_500_000 -> "3.5k"
+                        mapSizeMm >= 2_500_000 -> "2.5k"
+                        else -> "1.5k"
+                    }
+                    CompactTextChip(
+                        text = "${nPerTeam}v${nPerTeam}·$mapKmLabel",
+                        selected = setupExpanded,
+                        onClick = { setupExpanded = !setupExpanded },
                     )
-                }
 
-                // Procedural Map Reroll
-                ToolbarChip(
-                    label = "NEW MAP",
-                    selected = false,
-                    onClick = onResetProcedural,
-                ) {
-                    PixelDiceIcon()
+                    // Real Neural AI Toggle (AI:NN vs AI:BOT)
+                    CompactTextChip(
+                        text = if (useOnnxAi && onnxReady) "AI:NN" else "AI:BOT",
+                        selected = useOnnxAi && onnxReady,
+                        activeColor = HudAiActive,
+                        onClick = onToggleAiMode,
+                    )
+
+                    // Procedural Map Reroll
+                    IconToolbarChip(
+                        label = "NEW",
+                        selected = false,
+                        onClick = onResetProcedural,
+                    ) {
+                        PixelDiceIcon()
+                    }
                 }
             }
         }
@@ -231,7 +364,48 @@ fun SandboxHud(
 }
 
 @Composable
-private fun ToolbarChip(
+private fun DockDivider() {
+    Box(
+        modifier = Modifier
+            .width(1.dp)
+            .height(26.dp)
+            .background(HudBorder),
+    )
+}
+
+@Composable
+private fun CompactTextChip(
+    text: String,
+    selected: Boolean,
+    activeColor: Color = HudActive,
+    onClick: () -> Unit,
+) {
+    val bg = if (selected) activeColor else Color(0xFF282E26)
+    val border = if (selected) Color(0xFFFFE8A6) else HudBorder
+    Box(
+        modifier = Modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = if (selected) Color(0xFF141814) else Color(0xFFEAECE6),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun IconToolbarChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -241,29 +415,66 @@ private fun ToolbarChip(
     val border = if (selected) Color(0xFFFFE08A) else HudBorder
     Column(
         modifier = Modifier
+            .widthIn(min = 46.dp)
+            .height(38.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 5.dp),
+            .padding(horizontal = 7.dp, vertical = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Box(modifier = Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.size(16.dp), contentAlignment = Alignment.Center) {
             icon()
         }
+        Spacer(Modifier.height(1.dp))
         Text(
             text = label,
             color = if (selected) Color(0xFF141814) else Color(0xFFD6DDD2),
-            fontSize = 9.sp,
+            fontSize = 8.5.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
 
 @Composable
+private fun PixelEyeIcon(visible: Boolean) {
+    Canvas(modifier = Modifier.size(18.dp)) {
+        val w = size.width
+        val h = size.height
+        val c = if (visible) Color(0xFFE6ECE2) else HudActive
+        // Crisp pixel eye outline
+        drawOval(
+            color = c,
+            topLeft = Offset(w * 0.08f, h * 0.24f),
+            size = Size(w * 0.84f, h * 0.52f),
+            style = Stroke(width = w * 0.11f),
+        )
+        // Pupil
+        drawRect(
+            color = c,
+            topLeft = Offset(w * 0.39f, h * 0.39f),
+            size = Size(w * 0.22f, h * 0.22f),
+        )
+        if (!visible) {
+            // Diagonal slash when HUD is hidden
+            drawLine(
+                color = RedTeamColor,
+                start = Offset(w * 0.14f, h * 0.86f),
+                end = Offset(w * 0.86f, h * 0.14f),
+                strokeWidth = w * 0.13f,
+            )
+        }
+    }
+}
+
+@Composable
 private fun PixelPlayPauseIcon(paused: Boolean) {
-    Canvas(modifier = Modifier.size(16.dp)) {
+    Canvas(modifier = Modifier.size(15.dp)) {
         val w = size.width
         val h = size.height
         val c = if (paused) Color(0xFF9BE07A) else Color(0xFF141814)
@@ -284,7 +495,7 @@ private fun PixelPlayPauseIcon(paused: Boolean) {
 
 @Composable
 private fun PixelBrushIcon(tool: BrushTool) {
-    Canvas(modifier = Modifier.size(16.dp)) {
+    Canvas(modifier = Modifier.size(15.dp)) {
         val u = size.width / 8f
         when (tool) {
             BrushTool.PAN -> {
@@ -322,7 +533,7 @@ private fun PixelBrushIcon(tool: BrushTool) {
 
 @Composable
 private fun PixelDiceIcon() {
-    Canvas(modifier = Modifier.size(16.dp)) {
+    Canvas(modifier = Modifier.size(15.dp)) {
         val u = size.width / 8f
         drawRect(Color(0xFFEAECE4), Offset(1 * u, 1 * u), Size(6 * u, 6 * u))
         val dot = Color(0xFF1C201C)

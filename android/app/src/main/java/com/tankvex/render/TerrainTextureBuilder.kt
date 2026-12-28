@@ -6,25 +6,29 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Multi-tone 16-bit Pixel-Art GPU Terrain Texture Builder (`4x4` micro-pixels per 5m map cell).
- * Zero flat 1-color cells: renders sunlit meadow grassland with grass tufts, muddy/rocky 30m
- * rough boundary border, layered pine forest clusters, 2.5D stepped rocky ridges with south/east
- * drop shadows, cracked stone ruins/obstacles, and sandbag/concrete cover blocks.
- *
- * Supports partial `glTexSubImage2D` dirty-rect updates for 60 FPS WorldBox terrain painting.
+ * Multi-tone 16-bit Pixel-Art GPU Terrain Texture Builder (`SUB x SUB` micro-pixels per 5m cell).
+ * Phase 1.1 visual polish:
+ * - Organic notched corners & clustered pixel pine trees (trunk + shadow + sunlit canopy)
+ * - Jagged stepped 2.5D rocky ridges with south/east drop shadows & plateau boulders
+ * - Weathered cracked stone ruins with moss flecks & mortar lines
+ * - Sunlit meadow grassland with grass tufts, tiny wildflowers, and pebbles
+ * - Hash-feathered 30m muddy/rocky rough terrain border
+ * - Supports dynamic map grids (1.5km / 2.5km / 3.5km) and partial `glTexSubImage2D` brush updates.
  */
 class TerrainTextureBuilder(val gridW: Int, val gridH: Int) {
     companion object {
-        const val SUB = 4 // 4x4 micro-pixels per 5m map cell -> 1200x1200 for 300x300 map
         private const val BORDER_CELLS = 6 // 30m organic rough terrain border
     }
 
-    val texW = gridW * SUB
-    val texH = gridH * SUB
+    // 4x4 micro-pixels up to 2.5km (2000x2000), 3x3 for 3.5km (2100x2100) to stay fast & VRAM-friendly
+    val sub: Int = if (gridW > 520) 3 else 4
+    val texW = gridW * sub
+    val texH = gridH * sub
+
     private val rgbaBuf: ByteBuffer =
         ByteBuffer.allocateDirect(texW * texH * 4).order(ByteOrder.nativeOrder())
     private val dirtyBuf: ByteBuffer =
-        ByteBuffer.allocateDirect(64 * SUB * 64 * SUB * 4).order(ByteOrder.nativeOrder())
+        ByteBuffer.allocateDirect(64 * sub * 64 * sub * 4).order(ByteOrder.nativeOrder())
 
     var textureId: Int = 0
         private set
@@ -67,22 +71,29 @@ class TerrainTextureBuilder(val gridW: Int, val gridH: Int) {
             initGlTexture(cells)
             return
         }
-        val pw = cw * SUB
-        val ph = ch * SUB
+        val pw = cw * sub
+        val ph = ch * sub
         renderRegionToBuffer(cells, x0, y0, x1, y1, dirtyBuf, pw)
         dirtyBuf.position(0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
         GLES30.glTexSubImage2D(
             GLES30.GL_TEXTURE_2D,
             0,
-            x0 * SUB,
-            y0 * SUB,
+            x0 * sub,
+            y0 * sub,
             pw,
             ph,
             GLES30.GL_RGBA,
             GLES30.GL_UNSIGNED_BYTE,
             dirtyBuf,
         )
+    }
+
+    fun release() {
+        if (textureId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(textureId), 0)
+            textureId = 0
+        }
     }
 
     private fun hash2d(x: Int, y: Int): Int {
@@ -101,22 +112,24 @@ class TerrainTextureBuilder(val gridW: Int, val gridH: Int) {
         rowPixels: Int,
     ) {
         for (gy in gy0..gy1) {
+            val edgeDistY = minOf(gy, gridH - 1 - gy)
             for (gx in gx0..gx1) {
                 val flag = cells[gy * gridW + gx].toInt() and 0xFF
-                val nearEdge = gx < BORDER_CELLS || gx >= gridW - BORDER_CELLS ||
-                    gy < BORDER_CELLS || gy >= gridH - BORDER_CELLS
+                val edgeDist = minOf(minOf(gx, gridW - 1 - gx), edgeDistY)
                 val cellHash = hash2d(gx, gy)
+                val nearEdge = edgeDist < BORDER_CELLS ||
+                    (edgeDist == BORDER_CELLS && (cellHash and 3) == 0)
 
                 val southFlag = if (gy > 0) cells[(gy - 1) * gridW + gx].toInt() and 0xFF else flag
                 val eastFlag = if (gx + 1 < gridW) cells[gy * gridW + (gx + 1)].toInt() and 0xFF else flag
                 val northFlag = if (gy + 1 < gridH) cells[(gy + 1) * gridW + gx].toInt() and 0xFF else flag
                 val westFlag = if (gx > 0) cells[gy * gridW + (gx - 1)].toInt() and 0xFF else flag
 
-                for (sy in 0 until SUB) {
-                    val py = (gy - gy0) * SUB + sy
-                    for (sx in 0 until SUB) {
-                        val px = (gx - gx0) * SUB + sx
-                        val mh = hash2d(gx * SUB + sx, gy * SUB + sy)
+                for (sy in 0 until sub) {
+                    val py = (gy - gy0) * sub + sy
+                    for (sx in 0 until sub) {
+                        val px = (gx - gx0) * sub + sx
+                        val mh = hash2d(gx * sub + sx, gy * sub + sy)
                         val color = sampleMicroPixel(
                             flag, nearEdge, cellHash, mh, sx, sy,
                             northFlag, southFlag, eastFlag, westFlag,
@@ -144,73 +157,121 @@ class TerrainTextureBuilder(val gridW: Int, val gridH: Int) {
         eastFlag: Int,
         westFlag: Int,
     ): Int {
-        // 1. Obstacles / Cracked Stone Ruins (highest visual priority)
+        val last = sub - 1
+
+        // 1. Weathered Cracked Stone Ruins / Obstacles
         if ((flag and NativeTankSim.CELL_BLOCKER) != 0) {
-            val isSouthEdge = sy == 0 && (southFlag and NativeTankSim.CELL_BLOCKER) == 0
-            val isEastEdge = sx == SUB - 1 && (eastFlag and NativeTankSim.CELL_BLOCKER) == 0
-            val isNorthEdge = sy == SUB - 1 && (northFlag and NativeTankSim.CELL_BLOCKER) == 0
-            val isWestEdge = sx == 0 && (westFlag and NativeTankSim.CELL_BLOCKER) == 0
+            val openS = (southFlag and NativeTankSim.CELL_BLOCKER) == 0
+            val openE = (eastFlag and NativeTankSim.CELL_BLOCKER) == 0
+            val openN = (northFlag and NativeTankSim.CELL_BLOCKER) == 0
+            val openW = (westFlag and NativeTankSim.CELL_BLOCKER) == 0
+            // Organic chipped outer corner
+            if ((openS && openE && sx == last && sy == 0 && (ch and 1) == 0) ||
+                (openN && openW && sx == 0 && sy == last && (ch and 1) == 0)
+            ) {
+                return sampleMeadow(nearEdge, ch, mh, sx, sy)
+            }
             return when {
-                isSouthEdge || isEastEdge -> rgb(58, 54, 52) // dark cast rim
-                isNorthEdge || isWestEdge -> rgb(162, 154, 142) // sunlit stone bevel
-                (sx == 1 && sy == 2 && (ch and 3) == 0) || (mh and 15) == 0 -> rgb(74, 68, 64) // crack/mortar
-                (mh and 3) == 0 -> rgb(138, 130, 118)
-                else -> rgb(116, 108, 98)
+                (sy == 0 && openS) || (sx == last && openE) -> rgb(50, 46, 44) // dark cast rim
+                (sy == last && openN) || (sx == 0 && openW) -> rgb(168, 160, 146) // sunlit bevel
+                (mh and 15) == 0 -> rgb(66, 62, 58) // mortar crack
+                (mh and 31) == 5 -> rgb(78, 106, 58) // weathered moss fleck
+                (mh and 3) == 0 -> rgb(140, 132, 120)
+                else -> rgb(114, 106, 96)
             }
         }
 
-        // 2. Cover / Sandbag & Concrete Parapets
+        // 2. Sandbag / Concrete Tactical Cover
         if ((flag and NativeTankSim.CELL_COVER) != 0) {
             return when {
-                sy == 0 || sx == SUB - 1 -> rgb(96, 84, 64)
-                sy == SUB - 1 || sx == 0 -> rgb(198, 178, 136)
-                (sx + sy) % 2 == 0 -> rgb(172, 152, 114)
-                else -> rgb(150, 132, 98)
+                sy == 0 || sx == last -> rgb(92, 80, 60)
+                sy == last || sx == 0 -> rgb(204, 184, 140)
+                (sx + sy) % 2 == 0 -> rgb(176, 156, 116)
+                else -> rgb(150, 132, 96)
             }
         }
 
-        // 3. Layered Pixel Forest (dark trunk shadow + mid-green canopy + sunlit top-left crown)
+        // 3. Organic Clustered Pine Forest (rounded canopy + trunk + shadow + sunlit crown)
         if ((flag and NativeTankSim.CELL_FOREST) != 0) {
-            val isCanopyCore = (sx == 1 || sx == 2) && (sy == 1 || sy == 2)
+            val openS = (southFlag and NativeTankSim.CELL_FOREST) == 0
+            val openE = (eastFlag and NativeTankSim.CELL_FOREST) == 0
+            val openN = (northFlag and NativeTankSim.CELL_FOREST) == 0
+            val openW = (westFlag and NativeTankSim.CELL_FOREST) == 0
+            // Break straight rectangular edges by letting grass peek through outer corners
+            val isCornerPixel = (sx == 0 || sx == last) && (sy == 0 || sy == last)
+            if (isCornerPixel && (openN || openS || openE || openW) && ((mh and 3) != 0)) {
+                return sampleMeadow(nearEdge, ch, mh, sx, sy)
+            }
+            // Organic tree placement jitter per cell
+            val crownX = if (sub == 4) 1 + (ch and 1) else 1
+            val crownY = if (sub == 4) 1 + ((ch ushr 1) and 1) else 1
             return when {
-                sx == 1 && sy == 2 -> rgb(76, 138, 58) // sunlit top-left crown
-                isCanopyCore -> rgb(44, 96, 42)        // mid pine canopy
-                sx == 3 && sy == 0 -> rgb(24, 52, 26)  // dark trunk/canopy shadow
-                (mh and 3) == 0 -> rgb(54, 110, 46)
-                else -> rgb(34, 74, 34)
+                sx == crownX && sy == minOf(last, crownY + 1) -> rgb(90, 154, 62) // sunlit crown
+                sx == crownX && sy == crownY -> rgb(50, 110, 44) // mid pine foliage
+                sx == crownX && sy == maxOf(0, crownY - 1) && (ch and 3) == 0 -> rgb(74, 48, 28) // trunk peek
+                sx == minOf(last, crownX + 1) && sy == maxOf(0, crownY - 1) -> rgb(22, 48, 24) // canopy drop shadow
+                (mh and 3) == 0 -> rgb(62, 122, 50)
+                (mh and 7) == 1 -> rgb(32, 68, 32)
+                else -> rgb(40, 88, 38)
             }
         }
 
-        // 4. Stepped 2.5D Rocky Ridge (sunlit plateau + dark south/east cliff edge)
+        // 4. Jagged Stepped 2.5D Rocky Ridge
         if ((flag and NativeTankSim.CELL_RIDGE) != 0) {
-            val isCliffS = sy == 0 && (southFlag and NativeTankSim.CELL_RIDGE) == 0
-            val isCliffE = sx == SUB - 1 && (eastFlag and NativeTankSim.CELL_RIDGE) == 0
-            val isRimN = sy == SUB - 1 && (northFlag and NativeTankSim.CELL_RIDGE) == 0
-            val isRimW = sx == 0 && (westFlag and NativeTankSim.CELL_RIDGE) == 0
+            val openS = (southFlag and NativeTankSim.CELL_RIDGE) == 0
+            val openE = (eastFlag and NativeTankSim.CELL_RIDGE) == 0
+            val openN = (northFlag and NativeTankSim.CELL_RIDGE) == 0
+            val openW = (westFlag and NativeTankSim.CELL_RIDGE) == 0
+            val isOuterCorner = (openS && openE && sx == last && sy == 0) ||
+                (openS && openW && sx == 0 && sy == 0) ||
+                (openN && openE && sx == last && sy == last) ||
+                (openN && openW && sx == 0 && sy == last)
+            if (isOuterCorner) {
+                return sampleMeadow(nearEdge, ch, mh, sx, sy)
+            }
             return when {
-                isCliffS || isCliffE -> rgb(82, 80, 74)
-                isRimN || isRimW -> rgb(174, 168, 150)
-                (mh and 7) == 0 -> rgb(132, 128, 114)
-                else -> rgb(152, 146, 130)
+                (sy == 0 && openS) || (sx == last && openE) -> rgb(68, 66, 60) // deep cliff drop shadow
+                (sy == 1 && openS) || (sx == last - 1 && openE) -> rgb(104, 100, 90) // stepped rock face
+                (sy == last && openN) || (sx == 0 && openW) -> rgb(184, 178, 158) // sunlit cliff rim
+                (mh and 11) == 0 -> rgb(124, 120, 108) // plateau boulder
+                (mh and 7) == 1 -> rgb(168, 162, 144) // warm sandstone highlight
+                else -> rgb(148, 142, 126)
             }
         }
 
+        // Cast subtle drop-shadow onto meadow south/east of adjacent ridges or blockers
+        if ((northFlag and (NativeTankSim.CELL_BLOCKER or NativeTankSim.CELL_RIDGE)) != 0 && sy == last) {
+            return rgb(76, 100, 48)
+        }
+        if ((westFlag and (NativeTankSim.CELL_BLOCKER or NativeTankSim.CELL_RIDGE)) != 0 && sx == 0) {
+            return rgb(80, 104, 50)
+        }
+
+        return sampleMeadow(nearEdge, ch, mh, sx, sy)
+    }
+
+    private fun sampleMeadow(nearEdge: Boolean, ch: Int, mh: Int, sx: Int, sy: Int): Int {
         // 5. Organic 30m Boundary Rough Terrain (muddy/rocky off-road drag zone)
         if (nearEdge) {
             return when (mh and 7) {
-                0 -> rgb(118, 96, 66) // pebble/sand
-                1, 2 -> rgb(96, 82, 54) // dark mud
-                3 -> rgb(88, 102, 56) // scrub grass
-                else -> rgb(108, 90, 60)
+                0 -> rgb(126, 104, 70) // dry sand/pebble
+                1, 2 -> rgb(90, 74, 48) // dark mud
+                3 -> rgb(84, 98, 52) // scrub grass
+                4 -> rgb(114, 110, 96) // edge stone
+                else -> rgb(106, 88, 58)
             }
         }
 
-        // 6. Sunlit 16-bit Meadow Grassland (multi-shade grass + tufts + subtle dirt speckles)
-        return when (mh and 15) {
-            0 -> rgb(138, 174, 82)   // sunlit grass tuft highlight
-            1, 2 -> rgb(104, 142, 62) // deeper grass blade
-            3 -> rgb(124, 152, 74)   // warm olive grass
-            4 -> rgb(136, 132, 78)   // subtle dry dirt speckle
+        // 6. Sunlit 16-bit Meadow Grassland (multi-shade grass + tufts + wildflowers + pebbles)
+        val detail = mh and 127
+        return when {
+            detail == 0 -> rgb(222, 210, 108) // tiny yellow meadow flower
+            detail == 1 -> rgb(226, 228, 214) // tiny white wildflower
+            detail == 2 || detail == 3 -> rgb(134, 136, 124) // small field pebble
+            (mh and 15) == 0 -> rgb(142, 178, 84) // sunlit grass tuft
+            (mh and 15) == 1 || (mh and 15) == 2 -> rgb(100, 138, 58) // deep grass shadow
+            (mh and 15) == 3 -> rgb(126, 156, 74) // warm olive grass
+            (mh and 15) == 4 -> rgb(136, 130, 78) // subtle dry earth fleck
             else -> if (((ch + sx + sy) and 1) == 0) rgb(118, 156, 70) else rgb(112, 150, 66)
         }
     }

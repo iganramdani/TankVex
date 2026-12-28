@@ -2,7 +2,8 @@ package com.tankvex.sim
 
 /**
  * Zero-GC JNI bridge to Rust `libtank_ffi.so` (Single Source of Simulation Truth: `tank_core`).
- * All hot-path buffers are preallocated once and reused every frame.
+ * Supports up to 50v50 (100 active tanks), dynamic map sizes (1.5km / 2.5km / 3.5km),
+ * live terrain brush painting, and batched 5 Hz ONNX neural actor observation/action stepping.
  */
 class NativeTankSim(initialMapId: Int = 3) {
 
@@ -11,13 +12,23 @@ class NativeTankSim(initialMapId: Int = 3) {
             System.loadLibrary("tank_ffi")
         }
 
-        const val MAX_TANKS = 40
-        const val MAX_PROJECTILES = 128
+        const val MAX_TANKS = 100
+        const val MAX_PROJECTILES = 256
         const val MAX_EVENTS = 32
 
         const val TANK_STRIDE = 12
         const val PROJ_STRIDE = 5
         const val EVENT_STRIDE = 4
+
+        const val SELF_DIM = 24
+        const val TERRAIN_DIM = 16
+        const val MAX_ALLY_SLOTS = 9
+        const val ALLY_TOKEN_DIM = 15
+        const val MAX_ENEMY_SLOTS = 10
+        const val ENEMY_TOKEN_DIM = 17
+        const val GLOBAL_DIM = 7
+        const val ACTION_DIM = 4
+        const val ACTION_MASK_DIM = 26
 
         const val CELL_BLOCKER = 1
         const val CELL_COVER = 2
@@ -51,6 +62,16 @@ class NativeTankSim(initialMapId: Int = 3) {
         ): Int
 
         @JvmStatic
+        private external fun nativeResetSized(
+            handle: Long,
+            seed: Long,
+            mapId: Int,
+            mapSizeMm: Int,
+            compMode: Int,
+            nPerTeam: Int,
+        ): Int
+
+        @JvmStatic
         private external fun nativeGetMapDims(handle: Long, outDims: IntArray): Int
 
         @JvmStatic
@@ -71,6 +92,27 @@ class NativeTankSim(initialMapId: Int = 3) {
             handle: Long,
             ticks: Int,
             personalityMode: Int,
+            outInfo: IntArray,
+        ): Int
+
+        @JvmStatic
+        private external fun nativeGetActorObs(
+            handle: Long,
+            outSelf: FloatArray,
+            outTerrain: FloatArray,
+            outAlly: FloatArray,
+            outAllyMask: FloatArray,
+            outEnemy: FloatArray,
+            outEnemyMask: FloatArray,
+            outGlobal: FloatArray,
+            outActionMasks: ByteArray,
+        ): Int
+
+        @JvmStatic
+        private external fun nativeStepSandboxActions(
+            handle: Long,
+            actions: ByteArray,
+            ticks: Int,
             outInfo: IntArray,
         ): Int
 
@@ -106,10 +148,32 @@ class NativeTankSim(initialMapId: Int = 3) {
     val counts = IntArray(8) // [active, projs, events, tick, t0_alive, t1_alive, done, winner]
     val stepInfo = IntArray(6)
 
+    // Preallocated ONNX actor observation & action buffers (Zero-GC)
+    val obsSelf = FloatArray(MAX_TANKS * SELF_DIM)
+    val obsTerrain = FloatArray(MAX_TANKS * TERRAIN_DIM)
+    val obsAlly = FloatArray(MAX_TANKS * MAX_ALLY_SLOTS * ALLY_TOKEN_DIM)
+    val obsAllyMask = FloatArray(MAX_TANKS * MAX_ALLY_SLOTS)
+    val obsEnemy = FloatArray(MAX_TANKS * MAX_ENEMY_SLOTS * ENEMY_TOKEN_DIM)
+    val obsEnemyMask = FloatArray(MAX_TANKS * MAX_ENEMY_SLOTS)
+    val obsGlobal = FloatArray(MAX_TANKS * GLOBAL_DIM)
+    val actionMasks = ByteArray(MAX_TANKS * ACTION_MASK_DIM)
+    val nnActions = ByteArray(MAX_TANKS * ACTION_DIM)
+
     @Synchronized
-    fun reset(seed: Long, mapId: Int, compMode: Int = 0, nPerTeam: Int = 20) {
+    fun reset(seed: Long, mapId: Int, compMode: Int = 4, nPerTeam: Int = 20) {
+        resetSized(seed, mapId, 1_500_000, compMode, nPerTeam)
+    }
+
+    @Synchronized
+    fun resetSized(
+        seed: Long,
+        mapId: Int,
+        mapSizeMm: Int,
+        compMode: Int = 4,
+        nPerTeam: Int = 20,
+    ) {
         if (handle == 0L) return
-        nativeReset(handle, seed, mapId, compMode, nPerTeam)
+        nativeResetSized(handle, seed, mapId, mapSizeMm, compMode, nPerTeam)
         nativeGetMapDims(handle, mapDims)
         mapWidthMm = mapDims[0]
         mapHeightMm = mapDims[1]
@@ -128,6 +192,31 @@ class NativeTankSim(initialMapId: Int = 3) {
         if (handle == 0L) return
         System.arraycopy(tankData, 0, prevTankData, 0, tankData.size)
         nativeStepSandbox(handle, ticks, personalityMode, stepInfo)
+        pullRenderState()
+    }
+
+    @Synchronized
+    fun fillActorObs(): Int {
+        if (handle == 0L) return 0
+        val active = nativeGetActorObs(
+            handle,
+            obsSelf,
+            obsTerrain,
+            obsAlly,
+            obsAllyMask,
+            obsEnemy,
+            obsEnemyMask,
+            obsGlobal,
+            actionMasks,
+        )
+        return if (active > 0) active else 0
+    }
+
+    @Synchronized
+    fun stepTicksWithActions(actions: ByteArray, ticks: Int = 1) {
+        if (handle == 0L) return
+        System.arraycopy(tankData, 0, prevTankData, 0, tankData.size)
+        nativeStepSandboxActions(handle, actions, ticks, stepInfo)
         pullRenderState()
     }
 

@@ -31,7 +31,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         sim = NativeTankSim(initialMapId = 3)
-        sim.reset(seed = mapSeed, mapId = 3, compMode = 0, nPerTeam = 20)
+        sim.resetSized(seed = mapSeed, mapId = 3, mapSizeMm = 1_500_000, compMode = 4, nPerTeam = 20)
         onnxBrain = TankOnnxBrain(this)
 
         setContent {
@@ -41,10 +41,26 @@ class MainActivity : ComponentActivity() {
             var activeBrush by remember { mutableStateOf(BrushTool.PAN) }
             var brushRadiusMm by remember { mutableIntStateOf(35_000) }
             var nPerTeam by remember { mutableIntStateOf(20) }
+            var mapSizeMm by remember { mutableIntStateOf(1_500_000) }
+            var useOnnxAi by remember { mutableStateOf(onnxBrain.isLoaded) }
 
             val renderer = remember {
-                BattlefieldRenderer(sim) { snap ->
+                BattlefieldRenderer(sim, onnxBrain) { snap ->
                     runOnUiThread { telemetry = snap }
+                }
+            }
+
+            fun triggerReset(newSeed: Long, targetN: Int, targetMapSizeMm: Int) {
+                mapSeed = newSeed
+                glView?.queueEvent {
+                    sim.resetSized(
+                        seed = newSeed,
+                        mapId = 3,
+                        mapSizeMm = targetMapSizeMm,
+                        compMode = 4,
+                        nPerTeam = targetN,
+                    )
+                    renderer.requestFullTerrainReload(recenterCamera = true)
                 }
             }
 
@@ -61,6 +77,7 @@ class MainActivity : ComponentActivity() {
                         view.brushRadiusMm = brushRadiusMm
                         renderer.paused = paused
                         renderer.speedMultiplier = speed
+                        renderer.useOnnxAi = useOnnxAi && onnxBrain.isLoaded
                     },
                 )
 
@@ -71,25 +88,36 @@ class MainActivity : ComponentActivity() {
                     activeBrush = activeBrush,
                     brushRadiusMm = brushRadiusMm,
                     nPerTeam = nPerTeam,
+                    mapSizeMm = mapSizeMm,
                     onnxReady = onnxBrain.isLoaded,
+                    useOnnxAi = useOnnxAi,
                     onTogglePause = { paused = !paused },
                     onSelectSpeed = { speed = it },
                     onSelectBrush = { activeBrush = it },
                     onBrushRadiusChange = { brushRadiusMm = it },
                     onResetProcedural = {
-                        mapSeed += 1L
-                        val targetN = nPerTeam
-                        glView?.queueEvent {
-                            sim.reset(seed = mapSeed, mapId = 3, compMode = 0, nPerTeam = targetN)
-                            renderer.requestFullTerrainReload()
+                        triggerReset(mapSeed + 1L, nPerTeam, mapSizeMm)
+                    },
+                    onSelectTeamSize = { nextN ->
+                        if (nextN != nPerTeam) {
+                            nPerTeam = nextN
+                            triggerReset(mapSeed, nextN, mapSizeMm)
                         }
                     },
-                    onToggleTeamSize = {
-                        val nextN = if (nPerTeam == 20) 10 else 20
-                        nPerTeam = nextN
-                        glView?.queueEvent {
-                            sim.reset(seed = mapSeed, mapId = 3, compMode = 0, nPerTeam = nextN)
-                            renderer.requestFullTerrainReload()
+                    onSelectMapSize = { nextMm ->
+                        if (nextMm != mapSizeMm) {
+                            mapSizeMm = nextMm
+                            triggerReset(mapSeed, nPerTeam, nextMm)
+                        }
+                    },
+                    onToggleAiMode = {
+                        if (onnxBrain.isLoaded) {
+                            val next = !useOnnxAi
+                            useOnnxAi = next
+                            glView?.queueEvent {
+                                onnxBrain.resetHidden()
+                                renderer.useOnnxAi = next
+                            }
                         }
                     },
                 )
