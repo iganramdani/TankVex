@@ -405,14 +405,92 @@ def bc_train_on_buffer(
     }
 
 
+HFLIP_DIR_PERM = np.array([0, 7, 6, 5, 4, 3, 2, 1], dtype=np.int64)
+HFLIP_MOVE_PERM = np.array([0, 7, 6, 5, 4, 3, 2, 1, 8], dtype=np.int64)
+
+
+def apply_horizontal_flip_actions(actions: np.ndarray) -> np.ndarray:
+    """Mirrors egocentric move_dir (index 0) across arena X-axis (exact involution)."""
+    out = actions.copy()
+    out[..., 0] = HFLIP_MOVE_PERM[out[..., 0]]
+    return out
+
+
+def apply_horizontal_flip_obs_and_actions(
+    self_vec: np.ndarray,
+    terrain: np.ndarray,
+    ally_tokens: np.ndarray,
+    enemy_tokens: np.ndarray,
+    action_masks: np.ndarray,
+    critic_tokens: Optional[np.ndarray] = None,
+    critic_mask: Optional[np.ndarray] = None,
+    actions: Optional[np.ndarray] = None,
+) -> Dict[str, Optional[np.ndarray]]:
+    """Pure, exact X-axis mirror (x -> 1 - x, y unchanged) for Obs v13 + egocentric actions.
+
+    Verified algebraically against `crates/tank_core/src/observation.rs` and `tank_ffi/src/lib.rs`.
+    Applying this transform twice is an exact involution to floating-point precision.
+    """
+    sv = self_vec.copy()
+    sv[..., 0] = 1.0 - sv[..., 0]
+    sv[..., 2] = -sv[..., 2]
+    sv[..., 4] = -sv[..., 4]
+    sv[..., 6] = -sv[..., 6]
+
+    ter = terrain.reshape(*terrain.shape[:-1], 8, 2)[..., HFLIP_DIR_PERM, :].reshape(terrain.shape).copy()
+
+    a_tok = ally_tokens.copy()
+    a_tok[..., 1] = -a_tok[..., 1]
+    a_tok[..., 3] = -a_tok[..., 3]
+
+    e_tok = enemy_tokens.copy()
+    e_tok[..., 1] = -e_tok[..., 1]
+    e_tok[..., 6] = -e_tok[..., 6]
+
+    act_msk = action_masks.copy()
+    act_msk[..., 0:9] = act_msk[..., HFLIP_MOVE_PERM]
+
+    c_tok_out: Optional[np.ndarray] = None
+    if critic_tokens is not None:
+        c_tok_out = critic_tokens.copy()
+        if critic_mask is not None:
+            valid = critic_mask > 0.5
+            c_tok_out[..., 0] = np.where(valid, 1.0 - c_tok_out[..., 0], c_tok_out[..., 0])
+            c_tok_out[..., 2] = np.where(valid, -c_tok_out[..., 2], c_tok_out[..., 2])
+            c_tok_out[..., 4] = np.where(valid, -c_tok_out[..., 4], c_tok_out[..., 4])
+        else:
+            c_tok_out[..., 0] = 1.0 - c_tok_out[..., 0]
+            c_tok_out[..., 2] = -c_tok_out[..., 2]
+            c_tok_out[..., 4] = -c_tok_out[..., 4]
+
+    act_out = apply_horizontal_flip_actions(actions) if actions is not None else None
+    return {
+        "self_vec": sv,
+        "terrain": ter,
+        "ally_tokens": a_tok,
+        "enemy_tokens": e_tok,
+        "action_masks": act_msk,
+        "critic_tokens": c_tok_out,
+        "actions": act_out,
+    }
+
+
 class RolloutBuffer:
     """Preallocated rollout buffer for mirrored Team-0/Team-1 controlled tanks across E envs."""
 
-    def __init__(self, steps: int, num_envs: int, n_agents: int, hidden_dim: int) -> None:
+    def __init__(
+        self,
+        steps: int,
+        num_envs: int,
+        n_agents: int,
+        hidden_dim: int,
+        max_tanks: int = 40,
+    ) -> None:
         self.steps = steps
         self.num_envs = num_envs
         self.n_agents = n_agents
         self.hidden_dim = hidden_dim
+        self.max_tanks = int(max_tanks)
         self.ptr = 0
 
         self.self_vec = np.zeros((steps, num_envs, n_agents, SELF_DIM), dtype=np.float32)
@@ -430,8 +508,10 @@ class RolloutBuffer:
         self.h_in = np.zeros((steps, num_envs, n_agents, hidden_dim), dtype=np.float32)
         self.alive_mask = np.zeros((steps, num_envs, n_agents), dtype=np.float32)
 
-        self.critic_tokens = np.zeros((steps, num_envs, 20, CRITIC_TOKEN_DIM), dtype=np.float32)
-        self.critic_mask = np.zeros((steps, num_envs, 20), dtype=np.float32)
+        self.critic_tokens = np.zeros(
+            (steps, num_envs, self.max_tanks, CRITIC_TOKEN_DIM), dtype=np.float32
+        )
+        self.critic_mask = np.zeros((steps, num_envs, self.max_tanks), dtype=np.float32)
         self.critic_global = np.zeros((steps, num_envs, GLOBAL_DIM), dtype=np.float32)
 
         self.actions = np.zeros((steps, num_envs, n_agents, 4), dtype=np.int64)
@@ -483,8 +563,11 @@ class RolloutBuffer:
         self.h_in[t] = h_in
         self.alive_mask[t] = self_vec[:, :, 11] * (1.0 - self_vec[:, :, 12])
 
-        self.critic_tokens[t] = critic_tokens
-        self.critic_mask[t] = critic_mask
+        n_c = int(critic_tokens.shape[1])
+        self.critic_tokens[t].fill(0.0)
+        self.critic_mask[t].fill(0.0)
+        self.critic_tokens[t, :, :n_c] = critic_tokens[:, : self.max_tanks]
+        self.critic_mask[t, :, :n_c] = critic_mask[:, : self.max_tanks]
         self.critic_global[t] = critic_global
 
         self.actions[t] = actions
@@ -706,15 +789,17 @@ class MAPPOTrainer:
 
                 # Critic minibatch [T * B_e, ...] (zero-copy when full-batch, GPU index_select otherwise)
                 if is_full:
-                    c_tok = dev_c_tok.reshape(t_len * b_e, 20, CRITIC_TOKEN_DIM)
-                    c_msk = dev_c_msk.reshape(t_len * b_e, 20)
+                    c_tok = dev_c_tok.reshape(t_len * b_e, buf.max_tanks, CRITIC_TOKEN_DIM)
+                    c_msk = dev_c_msk.reshape(t_len * b_e, buf.max_tanks)
                     c_glb = dev_c_glb.reshape(t_len * b_e, GLOBAL_DIM)
                     old_val = dev_old_val.reshape(-1)
                     ret_t = dev_ret.reshape(-1)
                 else:
                     assert e_idx_t is not None
-                    c_tok = dev_c_tok.index_select(1, e_idx_t).reshape(t_len * b_e, 20, CRITIC_TOKEN_DIM)
-                    c_msk = dev_c_msk.index_select(1, e_idx_t).reshape(t_len * b_e, 20)
+                    c_tok = dev_c_tok.index_select(1, e_idx_t).reshape(
+                        t_len * b_e, buf.max_tanks, CRITIC_TOKEN_DIM
+                    )
+                    c_msk = dev_c_msk.index_select(1, e_idx_t).reshape(t_len * b_e, buf.max_tanks)
                     c_glb = dev_c_glb.index_select(1, e_idx_t).reshape(t_len * b_e, GLOBAL_DIM)
                     old_val = dev_old_val.index_select(1, e_idx_t).reshape(-1)
                     ret_t = dev_ret.index_select(1, e_idx_t).reshape(-1)

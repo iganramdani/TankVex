@@ -149,16 +149,19 @@ def run_mirrored_match(
     actual_shots_fired = 0
     stuck_steps = 0
     active_stuck_steps = 0
+    wall_lt50m_steps = 0
     alive_tank_steps = 0
     disabled_by_ammo_tanks = 0
     class_survival_steps = {c: 0 for c in CLASS_NAMES}
     class_total_steps = {c: 0 for c in CLASS_NAMES}
+    wall_norm_thresh = 50.0 / 1500.0
+    max_tanks = int(env.layout.max_tanks)
 
     for _ in range(max_decision_steps):
         if opponent_actor is None:
             actions = env.rule_bot_actions(personality_mode=opponent_personality).copy()
         else:
-            actions = np.zeros((20, 4), dtype=np.uint8)
+            actions = np.zeros((max_tanks, 4), dtype=np.uint8)
             opp_t = _obs_slice_to_torch(obs, opp_idx, device)
             opp_act, _, _, h_opp = sample_masked_actions(
                 opponent_actor, opp_t, h_opp, deterministic=True
@@ -182,6 +185,9 @@ def run_mirrored_match(
             if prev_alive[local_k]:
                 alive_tank_steps += 1
                 class_survival_steps[cls_name] += 1
+                ox, oy = float(sv[0]), float(sv[1])
+                if min(ox, 1.0 - ox, oy, 1.0 - oy) < wall_norm_thresh:
+                    wall_lt50m_steps += 1
                 if obs["action_masks"][tid, 25] == 1:
                     fire_legal_steps += 1
                 if my_act_np[local_k, 3] == 1:
@@ -226,6 +232,7 @@ def run_mirrored_match(
         "actual_shots_fired": actual_shots_fired,
         "stuck_steps": stuck_steps,
         "active_stuck_steps": active_stuck_steps,
+        "wall_lt50m_steps": wall_lt50m_steps,
         "alive_tank_steps": alive_tank_steps,
         "disabled_by_ammo_tanks": disabled_by_ammo_tanks,
         "class_survival_steps": class_survival_steps,
@@ -295,9 +302,12 @@ def _run_batched_matches(
     actual_shots = [0] * m
     stuck = [0] * m
     active_stuck = [0] * m
+    wall_lt50m = [0] * m
     alive_steps = [0] * m
     cls_surv = [{c: 0 for c in CLASS_NAMES} for _ in range(m)]
     cls_tot = [{c: 0 for c in CLASS_NAMES} for _ in range(m)]
+    wall_norm_thresh = 50.0 / 1500.0
+    max_tanks = int(vec.envs[0].layout.max_tanks)
 
     for _ in range(max_decision_steps):
         active_slots = [i for i in range(m) if active[i]]
@@ -340,7 +350,7 @@ def _run_batched_matches(
                     personality_mode=int(spec["opponent_personality"])
                 ).copy()
             else:
-                actions = np.zeros((20, 4), dtype=np.uint8)
+                actions = np.zeros((max_tanks, 4), dtype=np.uint8)
                 assert opp_act_np is not None
                 actions[opp_idx] = opp_act_np[pos]
 
@@ -363,6 +373,9 @@ def _run_batched_matches(
                 if prev_alive[local_k]:
                     alive_steps[i] += 1
                     cls_surv[i][cls_name] += 1
+                    ox, oy = float(sv[0]), float(sv[1])
+                    if min(ox, 1.0 - ox, oy, 1.0 - oy) < wall_norm_thresh:
+                        wall_lt50m[i] += 1
                     if obs["action_masks"][tid, 25] == 1:
                         fire_legal[i] += 1
                     if slot_my_act[local_k, 3] == 1:
@@ -421,6 +434,7 @@ def _run_batched_matches(
                 "actual_shots_fired": actual_shots[i],
                 "stuck_steps": stuck[i],
                 "active_stuck_steps": active_stuck[i],
+                "wall_lt50m_steps": wall_lt50m[i],
                 "alive_tank_steps": alive_steps[i],
                 "disabled_by_ammo_tanks": disabled_by_ammo_tanks,
                 "class_survival_steps": cls_surv[i],
@@ -507,6 +521,7 @@ def evaluate_gauntlet(
     tot_actual_shots = 0
     tot_stuck = 0
     tot_active_stuck = 0
+    tot_wall_lt50m = 0
     tot_alive_steps = 0
     tot_ammo0_disabled = 0
     cls_surv = {c: 0 for c in CLASS_NAMES}
@@ -539,6 +554,7 @@ def evaluate_gauntlet(
                 tot_actual_shots += res["actual_shots_fired"]
                 tot_stuck += res["stuck_steps"]
                 tot_active_stuck += res["active_stuck_steps"]
+                tot_wall_lt50m += res.get("wall_lt50m_steps", 0)
                 tot_alive_steps += res["alive_tank_steps"]
                 tot_ammo0_disabled += res["disabled_by_ammo_tanks"]
                 for c in CLASS_NAMES:
@@ -625,6 +641,7 @@ def evaluate_gauntlet(
         "actual_fire_rate": tot_actual_shots / max(1, tot_fire_legal),
         "stuck_step_rate": tot_stuck / max(1, tot_alive_steps),
         "active_stuck_step_rate": tot_active_stuck / max(1, tot_alive_steps),
+        "wall_lt50m_pct": (tot_wall_lt50m / max(1, tot_alive_steps)) * 100.0,
         "disabled_by_ammo_count": tot_ammo0_disabled,
         "per_class_survival_frac": {
             c: (cls_surv[c] / cls_tot[c]) if cls_tot[c] > 0 else None for c in CLASS_NAMES
