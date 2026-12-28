@@ -49,9 +49,10 @@ jobs:
       - name: Build libtank_ffi.so (arm64-v8a, 16 KB ELF page alignment)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.0.13004108
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.0.13004108
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
-          cargo ndk -t arm64-v8a -p 26 -o android/app/src/main/jniLibs build --release -p tank_ffi
+          cargo ndk -t arm64-v8a --platform 26 -o android/app/src/main/jniLibs build --release -p tank_ffi
 
       - name: Verify 16 KB ELF LOAD segment alignment (readelf)
         run: |
