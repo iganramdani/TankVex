@@ -70,56 +70,60 @@ fn snap_cell_mm(val: i32) -> i32 {
 
 fn build_3platoon_spawns(size_mm: i32) -> Vec<SpawnSpec> {
     let s = size_mm as i64;
-    let y_front = snap_cell_mm(((s * 140) / 1_000) as i32).max(115_000);
-    let y_back = snap_cell_mm(y_front - 60_000).max(55_000);
-
-    // Left platoon (7), Center platoon (6), Right platoon (7) — all >= 50m pairwise spacing
-    let left_pts = [
-        (snap_cell_mm(((s * 120) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 170) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 220) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 270) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 145) / 1_000) as i32), y_back),
-        (snap_cell_mm(((s * 195) / 1_000) as i32), y_back),
-        (snap_cell_mm(((s * 245) / 1_000) as i32), y_back),
-    ];
-    let center_pts = [
-        (snap_cell_mm(((s * 440) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 500) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 560) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 440) / 1_000) as i32), y_back),
-        (snap_cell_mm(((s * 500) / 1_000) as i32), y_back),
-        (snap_cell_mm(((s * 560) / 1_000) as i32), y_back),
-    ];
-    let right_pts = [
-        (snap_cell_mm(((s * 730) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 780) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 830) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 880) / 1_000) as i32), y_front),
-        (snap_cell_mm(((s * 755) / 1_000) as i32), y_back),
-        (snap_cell_mm(((s * 805) / 1_000) as i32), y_back),
-        (snap_cell_mm(((s * 855) / 1_000) as i32), y_back),
+    // 5 rows per team safely behind the 25.5% spawn screen and clear of the 30m map edge.
+    // On 1500m: y = 255m, 210m, 165m, 120m, 75m (45m row spacing).
+    let y_front = snap_cell_mm(((s * 170) / 1_000) as i32).max(165_000);
+    let row_step = snap_cell_mm(((s * 30) / 1_000) as i32).max(30_000);
+    let rows: [i32; 5] = [
+        y_front,
+        snap_cell_mm(y_front - row_step).max(135_000),
+        snap_cell_mm(y_front - row_step * 2).max(105_000),
+        snap_cell_mm(y_front - row_step * 3).max(75_000),
+        snap_cell_mm(y_front - row_step * 4).max(45_000),
     ];
 
-    // Interleave slots 0..19 across Center, Left, Right so 10v10 and 20v20 both spread across 3 platoons
-    let mut team0_pts = Vec::with_capacity(20);
+    // Left platoon (4 cols/row), Center platoon (3 cols/row), Right platoon (4 cols/row)
+    // All columns lie strictly behind the rot180 spawn screens / central ruin.
+    let left_x_pct: [i64; 4] = [110, 160, 210, 260];
+    let center_x_pct: [i64; 3] = [440, 500, 560];
+    let right_x_pct: [i64; 4] = [740, 790, 840, 890];
+
+    let mut left_pts = Vec::with_capacity(20);
+    let mut center_pts = Vec::with_capacity(15);
+    let mut right_pts = Vec::with_capacity(20);
+    for (r_idx, &y) in rows.iter().enumerate() {
+        let stagger: i64 = if r_idx % 2 == 1 { 12 } else { 0 };
+        for &xp in &left_x_pct {
+            left_pts.push((snap_cell_mm(((s * (xp + stagger)) / 1_000) as i32), y));
+        }
+        for &xp in &center_x_pct {
+            center_pts.push((snap_cell_mm(((s * xp) / 1_000) as i32), y));
+        }
+        for &xp in &right_x_pct {
+            right_pts.push((snap_cell_mm(((s * (xp - stagger)) / 1_000) as i32), y));
+        }
+    }
+
+    // Interleave slots 0..49 across Center, Left, Right from front to back
+    // so 10v10, 20v20, 30v30, and 50v50 all deploy evenly across 3 platoons.
+    let mut team0_pts = Vec::with_capacity(50);
     let (mut li, mut ci, mut ri) = (0usize, 0usize, 0usize);
-    while team0_pts.len() < 20 {
+    while team0_pts.len() < 50 {
         if ci < center_pts.len() {
             team0_pts.push(center_pts[ci]);
             ci += 1;
         }
-        if li < left_pts.len() && team0_pts.len() < 20 {
+        if li < left_pts.len() && team0_pts.len() < 50 {
             team0_pts.push(left_pts[li]);
             li += 1;
         }
-        if ri < right_pts.len() && team0_pts.len() < 20 {
+        if ri < right_pts.len() && team0_pts.len() < 50 {
             team0_pts.push(right_pts[ri]);
             ri += 1;
         }
     }
 
-    let mut spawns = Vec::with_capacity(40);
+    let mut spawns = Vec::with_capacity(100);
     for (slot, &(x, y)) in team0_pts.iter().enumerate() {
         spawns.push(SpawnSpec {
             team: 0,

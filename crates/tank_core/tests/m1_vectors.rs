@@ -978,14 +978,14 @@ fn test_step16_procedural_map_determinism_and_dynamic_3000m_smoke() {
             m1.cells, m2.cells,
             "Procedural map seed {seed} not deterministic"
         );
-        assert_eq!(m1.spawns.len(), 40);
+        assert_eq!(m1.spawns.len(), 100);
     }
 
-    // 2. Dynamic 3000m x 3000m map smoke test (validate_and_build + step_world + paint_circle_mm)
-    let mut big_map = MapGrid::generate_procedural(999, 3_000_000, 3_000_000);
-    assert_eq!(big_map.width_mm, 3_000_000);
-    assert_eq!(big_map.grid_w, 600);
-    assert_eq!(big_map.cells.len(), 600 * 600);
+    // 2. Dynamic 3500m x 3500m map + 50v50 (100 active tanks) smoke test
+    let mut big_map = MapGrid::generate_procedural(999, 3_500_000, 3_500_000);
+    assert_eq!(big_map.width_mm, 3_500_000);
+    assert_eq!(big_map.grid_w, 700);
+    assert_eq!(big_map.cells.len(), 700 * 700);
 
     // Sandbox brush paint + clear
     big_map.paint_circle_mm(
@@ -1003,18 +1003,18 @@ fn test_step16_procedural_map_determinism_and_dynamic_3000m_smoke() {
     assert_eq!(big_map.cell_flags(200, 200) & CELL_BLOCKER, 0);
     assert_ne!(big_map.cell_flags(200, 200) & CELL_FOREST, 0);
 
-    let mut state = WorldState::new(3000);
-    big_map.spawn_teams(&mut state, 20, |_| TankClass::Medium);
+    let mut state = WorldState::new(3500);
+    big_map.spawn_teams(&mut state, 50, |_| TankClass::Medium);
     let acts = [TankAction {
         move_dir: 0,
         speed_level: 2,
         target_slot: 10,
         fire_cmd: 0,
-    }; 40];
+    }; 100];
     for _ in 0..30 {
         step_world(&mut state, &big_map, &acts);
     }
-    assert_eq!(state.active_tanks, 40);
+    assert_eq!(state.active_tanks, 100);
     assert_eq!(state.tick, 30);
 }
 

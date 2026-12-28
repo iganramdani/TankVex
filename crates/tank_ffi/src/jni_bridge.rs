@@ -8,13 +8,18 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::JNIEnv;
 
 use crate::{
-    tank_env_copy_map_cells, tank_env_create, tank_env_destroy, tank_env_get_map_info,
-    tank_env_get_render_state, tank_env_paint_circle, tank_env_step_sandbox, TankEnvHandle,
-    TankStepInfo, TANK_EVENT_STRIDE, TANK_MAX_RENDER_EVENTS, TANK_OK, TANK_PROJ_STRIDE,
-    TANK_RENDER_STRIDE,
+    tank_env_copy_map_cells, tank_env_create, tank_env_destroy, tank_env_get_actor_obs,
+    tank_env_get_map_info, tank_env_get_render_state, tank_env_paint_circle, tank_env_reset_sized,
+    tank_env_step_sandbox, tank_env_step_sandbox_actions, TankEnvHandle, TankStepInfo,
+    TANK_ACTION_DIM, TANK_ACTION_MASK_DIM, TANK_EVENT_STRIDE, TANK_MAX_RENDER_EVENTS, TANK_OK,
+    TANK_PROJ_STRIDE, TANK_RENDER_STRIDE,
 };
 use tank_core::class_table::TankClass;
 use tank_core::map::{MapGrid, DEFAULT_MAP_HEIGHT_MM, DEFAULT_MAP_WIDTH_MM};
+use tank_core::observation::{
+    ALLY_TOKEN_DIM, ENEMY_TOKEN_DIM, GLOBAL_DIM, MAX_ALLY_SLOTS, MAX_ENEMY_SLOTS, SELF_DIM,
+    TERRAIN_DIM,
+};
 use tank_core::state::{WorldState, MAX_PROJECTILES, MAX_TANKS};
 
 fn select_sandbox_class(comp_mode: u32, slot: usize) -> TankClass {
@@ -291,6 +296,173 @@ pub extern "system" fn Java_com_tankvex_sim_NativeTankSim_nativeGetRenderState(
         info.winner as i32,
     ];
     if env.set_int_array_region(&out_counts, 0, &counts).is_err() {
+        return -3;
+    }
+    TANK_OK
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tankvex_sim_NativeTankSim_nativeResetSized(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    seed: jlong,
+    map_id: jint,
+    map_size_mm: jint,
+    comp_mode: jint,
+    n_per_team: jint,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let mut info = TankStepInfo::default();
+    let n_u = n_per_team.clamp(1, (MAX_TANKS / 2) as i32) as u32;
+    unsafe {
+        tank_env_reset_sized(
+            handle as *mut TankEnvHandle,
+            seed as u64,
+            map_id.clamp(0, 3) as u32,
+            map_size_mm,
+            comp_mode.max(0) as u32,
+            n_u,
+            &mut info,
+        )
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_tankvex_sim_NativeTankSim_nativeGetActorObs(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    out_self: JFloatArray,
+    out_terrain: JFloatArray,
+    out_ally: JFloatArray,
+    out_ally_mask: JFloatArray,
+    out_enemy: JFloatArray,
+    out_enemy_mask: JFloatArray,
+    out_global: JFloatArray,
+    out_action_masks: JByteArray,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let env_h = unsafe { &mut *(handle as *mut TankEnvHandle) };
+    let active = env_h.state.active_tanks.min(MAX_TANKS);
+    if active == 0 {
+        return TANK_OK;
+    }
+    let mut buf_self = vec![0.0f32; active * SELF_DIM];
+    let mut buf_terrain = vec![0.0f32; active * TERRAIN_DIM];
+    let mut buf_ally = vec![0.0f32; active * MAX_ALLY_SLOTS * ALLY_TOKEN_DIM];
+    let mut buf_ally_mask = vec![0.0f32; active * MAX_ALLY_SLOTS];
+    let mut buf_enemy = vec![0.0f32; active * MAX_ENEMY_SLOTS * ENEMY_TOKEN_DIM];
+    let mut buf_enemy_mask = vec![0.0f32; active * MAX_ENEMY_SLOTS];
+    let mut buf_global = vec![0.0f32; active * GLOBAL_DIM];
+    let mut buf_act_masks = vec![0u8; active * TANK_ACTION_MASK_DIM];
+
+    let rc = unsafe {
+        tank_env_get_actor_obs(
+            handle as *mut TankEnvHandle,
+            buf_self.as_mut_ptr(),
+            buf_self.len(),
+            buf_terrain.as_mut_ptr(),
+            buf_terrain.len(),
+            buf_ally.as_mut_ptr(),
+            buf_ally.len(),
+            buf_ally_mask.as_mut_ptr(),
+            buf_ally_mask.len(),
+            buf_enemy.as_mut_ptr(),
+            buf_enemy.len(),
+            buf_enemy_mask.as_mut_ptr(),
+            buf_enemy_mask.len(),
+            buf_global.as_mut_ptr(),
+            buf_global.len(),
+            buf_act_masks.as_mut_ptr(),
+            buf_act_masks.len(),
+        )
+    };
+    if rc != TANK_OK {
+        return rc;
+    }
+
+    if env.set_float_array_region(&out_self, 0, &buf_self).is_err()
+        || env
+            .set_float_array_region(&out_terrain, 0, &buf_terrain)
+            .is_err()
+        || env.set_float_array_region(&out_ally, 0, &buf_ally).is_err()
+        || env
+            .set_float_array_region(&out_ally_mask, 0, &buf_ally_mask)
+            .is_err()
+        || env
+            .set_float_array_region(&out_enemy, 0, &buf_enemy)
+            .is_err()
+        || env
+            .set_float_array_region(&out_enemy_mask, 0, &buf_enemy_mask)
+            .is_err()
+        || env
+            .set_float_array_region(&out_global, 0, &buf_global)
+            .is_err()
+    {
+        return -3;
+    }
+    let signed_masks: &[i8] = unsafe {
+        std::slice::from_raw_parts(buf_act_masks.as_ptr() as *const i8, buf_act_masks.len())
+    };
+    if env
+        .set_byte_array_region(&out_action_masks, 0, signed_masks)
+        .is_err()
+    {
+        return -3;
+    }
+    active as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tankvex_sim_NativeTankSim_nativeStepSandboxActions(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    actions: JByteArray,
+    ticks: jint,
+    out_info: JIntArray,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let len = match env.get_array_length(&actions) {
+        Ok(n) if n > 0 => n as usize,
+        _ => return -3,
+    };
+    let mut signed = vec![0i8; len];
+    if env.get_byte_array_region(&actions, 0, &mut signed).is_err() {
+        return -3;
+    }
+    let unsigned: &[u8] =
+        unsafe { std::slice::from_raw_parts(signed.as_ptr() as *const u8, signed.len()) };
+    let mut info = TankStepInfo::default();
+    let rc = unsafe {
+        tank_env_step_sandbox_actions(
+            handle as *mut TankEnvHandle,
+            unsigned.as_ptr(),
+            unsigned.len(),
+            ticks.clamp(1, 60) as u32,
+            &mut info,
+        )
+    };
+    if rc != TANK_OK {
+        return rc;
+    }
+    let vals = [
+        info.tick as i32,
+        info.active_tanks as i32,
+        info.done as i32,
+        info.winner as i32,
+        info.team0_alive as i32,
+        info.team1_alive as i32,
+    ];
+    if env.set_int_array_region(&out_info, 0, &vals).is_err() {
         return -3;
     }
     TANK_OK

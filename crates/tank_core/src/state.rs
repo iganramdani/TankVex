@@ -1,4 +1,4 @@
-//! Zero-GC fixed-capacity SoA WorldState (40 tanks, 128 projectiles, 128 events).
+//! Zero-GC fixed-capacity SoA WorldState (100 tanks, 256 projectiles, 128 events).
 
 use crate::class_table::{spec_for, TankClass};
 use crate::event::EventRing;
@@ -7,8 +7,8 @@ use crate::los::LosCache;
 use crate::projectile::Projectile;
 use crate::rng::RngStreams;
 
-pub const MAX_TANKS: usize = 40;
-pub const MAX_PROJECTILES: usize = 128;
+pub const MAX_TANKS: usize = 100;
+pub const MAX_PROJECTILES: usize = 256;
 
 pub const BIT_DRIVER: u8 = 1 << 0;
 pub const BIT_GUNNER: u8 = 1 << 1;

@@ -14,7 +14,7 @@ extern "C" {
 #define TANK_FFI_ABI_VERSION 1u
 #define TANK_OBS_SCHEMA_VERSION 13u
 
-#define TANK_MAX_TANKS 40u
+#define TANK_MAX_TANKS 100u
 #define TANK_DECISION_INTERVAL_TICKS 6u
 #define TANK_MAX_MATCH_TICKS 14400u
 
@@ -181,6 +181,44 @@ int32_t tank_env_step_sandbox(
     TankEnvHandle *handle,
     uint32_t ticks,
     uint32_t personality_mode,
+    TankStepInfo *out_info
+);
+
+int32_t tank_env_reset_sized(
+    TankEnvHandle *handle,
+    uint64_t seed,
+    uint32_t map_id,
+    int32_t map_size_mm,
+    uint32_t comp_mode,
+    uint32_t n_per_team,
+    TankStepInfo *out_info
+);
+
+int32_t tank_env_get_actor_obs(
+    TankEnvHandle *handle,
+    float *out_self,
+    size_t out_self_len,
+    float *out_terrain,
+    size_t out_terrain_len,
+    float *out_ally,
+    size_t out_ally_len,
+    float *out_ally_mask,
+    size_t out_ally_mask_len,
+    float *out_enemy,
+    size_t out_enemy_len,
+    float *out_enemy_mask,
+    size_t out_enemy_mask_len,
+    float *out_global,
+    size_t out_global_len,
+    uint8_t *out_action_masks,
+    size_t out_action_masks_len
+);
+
+int32_t tank_env_step_sandbox_actions(
+    TankEnvHandle *handle,
+    const uint8_t *actions_u8,
+    size_t actions_len,
+    uint32_t ticks,
     TankStepInfo *out_info
 );
 

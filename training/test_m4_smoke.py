@@ -1634,7 +1634,7 @@ def test_step16_hflip_involution_geometry_and_20v20_procedural_onnx() -> None:
         vec = TankVexVecEnv(num_envs=2, map_ids=[3, 3])
         try:
             max_tanks = int(vec.envs[0].layout.max_tanks)
-            assert max_tanks == 40
+            assert max_tanks == 100
             buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim, max_tanks=max_tanks)
             env_teams, my_slots, my_rep_slot = build_team_slots(2, 20, mirror_teams=True)
             obs, infos = vec.reset(seeds=[901, 902], map_ids=[3, 3], comp_mode=0, n_per_team=20)

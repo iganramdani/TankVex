@@ -9,7 +9,9 @@ use tank_core::class_table::{spec_for, TankClass};
 use tank_core::event::EventKind;
 use tank_core::execution::check_fire_legality;
 use tank_core::fixed::{angle_diff_brads, atan2_brads, lut_cos_q15, lut_sin_q15};
-use tank_core::map::{MapGrid, DEFAULT_MAP_HEIGHT_MM, DEFAULT_MAP_WIDTH_MM};
+use tank_core::map::{
+    MapGrid, DEFAULT_MAP_HEIGHT_MM, DEFAULT_MAP_WIDTH_MM, MAX_MAP_SIZE_MM, MIN_MAP_SIZE_MM,
+};
 use tank_core::observation::{
     build_observation, TankObservation, ALLY_TOKEN_DIM, ENEMY_TOKEN_DIM, GLOBAL_DIM,
     MAX_ALLY_SLOTS, MAX_ENEMY_SLOTS, SELF_DIM, TERRAIN_DIM,
@@ -1091,6 +1093,290 @@ pub unsafe extern "C" fn tank_env_get_render_state(
         *out_info = TankStepInfo {
             tick: env.state.tick,
             active_tanks: active as u32,
+            done,
+            winner,
+            team0_alive: t0,
+            team1_alive: t1,
+            _pad: 0,
+            state_hash: env.state.state_hash(),
+        };
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Resets the sandbox environment with a custom square map size (`1000m..=5000m`) for procedural maps (`map_id = 3`).
+///
+/// # Safety
+/// `handle` and `out_info` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn tank_env_reset_sized(
+    handle: *mut TankEnvHandle,
+    seed: u64,
+    map_id: u32,
+    map_size_mm: i32,
+    comp_mode: u32,
+    n_per_team: u32,
+    out_info: *mut TankStepInfo,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_info.is_null() {
+            return TANK_ERR_NULL_PTR;
+        }
+        if map_id > 3 || n_per_team == 0 || (n_per_team as usize) * 2 > MAX_TANKS {
+            return TANK_ERR_INVALID_ARG;
+        }
+        let env = &mut *handle;
+        env.active_map_idx = map_id as usize;
+        if map_id == 3 {
+            let clamped = map_size_mm.clamp(MIN_MAP_SIZE_MM, MAX_MAP_SIZE_MM);
+            env.maps[3] = MapGrid::generate_procedural(seed, clamped, clamped);
+        }
+        env.event_counts.fill(0);
+        env.recent_event_count = 0;
+        env.win_awarded = false;
+        let mut state = WorldState::new(seed);
+        env.maps[env.active_map_idx].spawn_teams(&mut state, n_per_team as usize, |i| {
+            select_class(comp_mode, i)
+        });
+        env.team_init_hp = [team_hp_sum(&state, 0).max(1), team_hp_sum(&state, 1).max(1)];
+        env.team_ff_acc = [0.0, 0.0];
+        env.state = state;
+
+        let (done, winner, t0, t1) = evaluate_match_status(&env.state);
+        *out_info = TankStepInfo {
+            tick: env.state.tick,
+            active_tanks: env.state.active_tanks as u32,
+            done,
+            winner,
+            team0_alive: t0,
+            team1_alive: t1,
+            _pad: 0,
+            state_hash: env.state.state_hash(),
+        };
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Exports compact actor observations (`0..active_tanks`) with float masks ready for batched ONNX inference.
+///
+/// # Safety
+/// All pointers must be valid non-null pointers sized for `active_tanks` entries.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tank_env_get_actor_obs(
+    handle: *mut TankEnvHandle,
+    out_self: *mut f32,
+    out_self_len: usize,
+    out_terrain: *mut f32,
+    out_terrain_len: usize,
+    out_ally: *mut f32,
+    out_ally_len: usize,
+    out_ally_mask: *mut f32,
+    out_ally_mask_len: usize,
+    out_enemy: *mut f32,
+    out_enemy_len: usize,
+    out_enemy_mask: *mut f32,
+    out_enemy_mask_len: usize,
+    out_global: *mut f32,
+    out_global_len: usize,
+    out_action_masks: *mut u8,
+    out_action_masks_len: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || out_self.is_null()
+            || out_terrain.is_null()
+            || out_ally.is_null()
+            || out_ally_mask.is_null()
+            || out_enemy.is_null()
+            || out_enemy_mask.is_null()
+            || out_global.is_null()
+            || out_action_masks.is_null()
+        {
+            return TANK_ERR_NULL_PTR;
+        }
+        let env = &mut *handle;
+        let active = env.state.active_tanks.min(MAX_TANKS);
+        if out_self_len < active * SELF_DIM
+            || out_terrain_len < active * TERRAIN_DIM
+            || out_ally_len < active * MAX_ALLY_SLOTS * ALLY_TOKEN_DIM
+            || out_ally_mask_len < active * MAX_ALLY_SLOTS
+            || out_enemy_len < active * MAX_ENEMY_SLOTS * ENEMY_TOKEN_DIM
+            || out_enemy_mask_len < active * MAX_ENEMY_SLOTS
+            || out_global_len < active * GLOBAL_DIM
+            || out_action_masks_len < active * TANK_ACTION_MASK_DIM
+        {
+            return TANK_ERR_BUFFER_TOO_SMALL;
+        }
+
+        let s_self = slice::from_raw_parts_mut(out_self, active * SELF_DIM);
+        let s_terrain = slice::from_raw_parts_mut(out_terrain, active * TERRAIN_DIM);
+        let s_ally = slice::from_raw_parts_mut(out_ally, active * MAX_ALLY_SLOTS * ALLY_TOKEN_DIM);
+        let s_ally_mask = slice::from_raw_parts_mut(out_ally_mask, active * MAX_ALLY_SLOTS);
+        let s_enemy =
+            slice::from_raw_parts_mut(out_enemy, active * MAX_ENEMY_SLOTS * ENEMY_TOKEN_DIM);
+        let s_enemy_mask = slice::from_raw_parts_mut(out_enemy_mask, active * MAX_ENEMY_SLOTS);
+        let s_global = slice::from_raw_parts_mut(out_global, active * GLOBAL_DIM);
+        let s_act_masks =
+            slice::from_raw_parts_mut(out_action_masks, active * TANK_ACTION_MASK_DIM);
+
+        let map = &env.maps[env.active_map_idx];
+        for i in 0..active {
+            build_observation(
+                &env.state,
+                map,
+                i,
+                env.phase_id,
+                env.ff_weight,
+                &mut env.obs_scratch,
+            );
+            let ob = &env.obs_scratch;
+            s_self[i * SELF_DIM..(i + 1) * SELF_DIM].copy_from_slice(&ob.self_vec);
+            s_terrain[i * TERRAIN_DIM..(i + 1) * TERRAIN_DIM].copy_from_slice(&ob.terrain_probes);
+
+            let ally_base = i * MAX_ALLY_SLOTS * ALLY_TOKEN_DIM;
+            for (s, tok) in ob.ally_tokens.iter().enumerate() {
+                let off = ally_base + s * ALLY_TOKEN_DIM;
+                s_ally[off..off + ALLY_TOKEN_DIM].copy_from_slice(tok);
+            }
+            let am_base = i * MAX_ALLY_SLOTS;
+            for (s, &m) in ob.ally_mask.iter().enumerate() {
+                s_ally_mask[am_base + s] = if m != 0 { 1.0 } else { 0.0 };
+            }
+
+            let enemy_base = i * MAX_ENEMY_SLOTS * ENEMY_TOKEN_DIM;
+            for (s, tok) in ob.enemy_tokens.iter().enumerate() {
+                let off = enemy_base + s * ENEMY_TOKEN_DIM;
+                s_enemy[off..off + ENEMY_TOKEN_DIM].copy_from_slice(tok);
+            }
+            let em_base = i * MAX_ENEMY_SLOTS;
+            for (s, &m) in ob.enemy_mask.iter().enumerate() {
+                s_enemy_mask[em_base + s] = if m != 0 { 1.0 } else { 0.0 };
+            }
+
+            s_global[i * GLOBAL_DIM..(i + 1) * GLOBAL_DIM].copy_from_slice(&ob.global_vec);
+
+            // Action masks (26 bytes: move_dir[9] + speed[3] + target[12] + fire[2])
+            let am = &mut s_act_masks[i * TANK_ACTION_MASK_DIM..(i + 1) * TANK_ACTION_MASK_DIM];
+            let alive = env.state.alive[i];
+            let disabled = env.state.disabled[i];
+            let can_act = alive && !disabled;
+            let can_move = can_act && !env.state.track_disabled(i);
+            let move_flag = if can_move { 1 } else { 0 };
+            am[..8].fill(move_flag);
+            am[8] = 1;
+            am[9] = 1;
+            am[10] = move_flag;
+            am[11] = move_flag;
+            for (dst, &m) in am[12..12 + MAX_ENEMY_SLOTS]
+                .iter_mut()
+                .zip(ob.enemy_mask.iter())
+            {
+                *dst = if can_act && m == 1 { 1 } else { 0 };
+            }
+            am[22] = if can_act { 1 } else { 0 };
+            am[23] = 1;
+
+            let my_team = env.state.team[i] as usize;
+            let mut min_aim_err = i32::MAX;
+            for e in 0..active {
+                if env.state.team[e] as usize == my_team {
+                    continue;
+                }
+                let vis = env.state.enemy_visible[my_team][e] && env.state.alive[e];
+                let remembered = env.state.enemy_known[my_team][e]
+                    && env.state.enemy_last_alive[my_team][e]
+                    && env.state.enemy_memory_age[my_team][e] <= 150;
+                if !vis && !remembered {
+                    continue;
+                }
+                let (tx, ty) = if vis {
+                    (env.state.x_mm[e], env.state.y_mm[e])
+                } else {
+                    (
+                        env.state.enemy_last_x_mm[my_team][e],
+                        env.state.enemy_last_y_mm[my_team][e],
+                    )
+                };
+                let desired = atan2_brads(
+                    (ty - env.state.y_mm[i]) as i64,
+                    (tx - env.state.x_mm[i]) as i64,
+                );
+                let err = angle_diff_brads(desired, env.state.turret_brads[i]).abs();
+                if err < min_aim_err {
+                    min_aim_err = err;
+                }
+            }
+            let has_valid_target = min_aim_err != i32::MAX;
+            let effective_aim_err = if has_valid_target {
+                min_aim_err
+            } else {
+                AIM_TOLERANCE_BRADS + 1
+            };
+            let reason = check_fire_legality(&env.state, i, effective_aim_err);
+            am[24] = 1;
+            am[25] = if can_act && has_valid_target && reason == FireMaskReason::Legal {
+                1
+            } else {
+                0
+            };
+        }
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Advances the sandbox simulation by `ticks` 30 Hz ticks using externally supplied actions (e.g., ONNX NN).
+///
+/// # Safety
+/// `handle`, `actions_u8`, and `out_info` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn tank_env_step_sandbox_actions(
+    handle: *mut TankEnvHandle,
+    actions_u8: *const u8,
+    actions_len: usize,
+    ticks: u32,
+    out_info: *mut TankStepInfo,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || actions_u8.is_null() || out_info.is_null() {
+            return TANK_ERR_NULL_PTR;
+        }
+        if ticks == 0 || ticks > 60 {
+            return TANK_ERR_INVALID_ARG;
+        }
+        let env = &mut *handle;
+        let active = env.state.active_tanks.min(MAX_TANKS);
+        if actions_len < active * TANK_ACTION_DIM {
+            return TANK_ERR_BUFFER_TOO_SMALL;
+        }
+        let raw = slice::from_raw_parts(actions_u8, active * TANK_ACTION_DIM);
+        for (i, dst) in env.actions_scratch.iter_mut().enumerate().take(active) {
+            let base = i * TANK_ACTION_DIM;
+            *dst = TankAction {
+                move_dir: raw[base].min(8),
+                speed_level: raw[base + 1].min(2),
+                target_slot: raw[base + 2].min(11),
+                fire_cmd: raw[base + 3].min(1),
+            };
+        }
+        env.recent_event_count = 0;
+        if evaluate_match_status(&env.state).0 == 0 {
+            for _ in 0..ticks {
+                let map = &env.maps[env.active_map_idx];
+                step_world(&mut env.state, map, &env.actions_scratch[..active]);
+                record_render_events(env);
+                if evaluate_match_status(&env.state).0 != 0 {
+                    break;
+                }
+            }
+        }
+        let (done, winner, t0, t1) = evaluate_match_status(&env.state);
+        *out_info = TankStepInfo {
+            tick: env.state.tick,
+            active_tanks: env.state.active_tanks as u32,
             done,
             winner,
             team0_alive: t0,
