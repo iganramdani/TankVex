@@ -1354,6 +1354,115 @@ def test_v2_c2_arch_tbptt_valuenorm_and_mixed_league() -> None:
             )
             assert (denorm_v - (raw_v * tr.ret_norm.std + tr.ret_norm.mean)).abs().max().item() < 1e-4
 
+
+
+def test_v2_1_autopilot_and_relay() -> None:
+    """Verifies opt-in Auto-Pilot Pillars 1-3, 2-sided entropy ceiling/floor, and state round-trip."""
+    import torch
+    from training.mappo import MAPPOConfig, MAPPOTrainer, RolloutBuffer
+    from training.models import TankActorNet, TankCentralCriticNet
+
+    device = torch.device("cpu")
+    cfg = MAPPOConfig(
+        num_envs=2,
+        rollout_steps=8,
+        n_per_team=2,
+        ppo_epochs=3,
+        num_minibatches=1,
+        critic_warmup_updates=0,
+        post_warmup_updates=0,
+        actor_lr=1.4e-4,
+        critic_lr=5.6e-4,
+        entropy_start=0.001,
+        entropy_end=0.0003,
+        hidden_dim=64,
+        entity_dim=32,
+        use_cross_attn=True,
+        attn_heads=2,
+        entity_layer_norm=True,
+        critic_entity_dim=32,
+        critic_hidden_dim=64,
+        critic_use_attn=True,
+        bptt_chunk_len=4,
+        fix_value_norm=True,
+        normalize_advantages=False,
+        auto_pilot=True,
+        target_kl_per_head=0.0006,
+        auto_lr_min=3e-5,
+        auto_lr_max=2.5e-4,
+        auto_ent_min=1e-4,
+        auto_ent_max=0.002,
+    )
+    actor = TankActorNet(
+        entity_dim=32, hidden_dim=64, use_cross_attn=True, attn_heads=2, entity_layer_norm=True
+    )
+    critic = TankCentralCriticNet(entity_dim=32, hidden_dim=64, use_attn=True, attn_heads=2)
+    trainer = MAPPOTrainer(actor, critic, cfg, device)
+
+    buf = RolloutBuffer(steps=8, num_envs=2, n_agents=2, hidden_dim=64)
+    rng = np.random.default_rng(123)
+    for _ in range(8):
+        sv = rng.standard_normal(buf.self_vec.shape[1:]).astype(np.float32)
+        sv[..., 11] = 1.0
+        sv[..., 12] = 0.0
+        ter = rng.standard_normal(buf.terrain.shape[1:]).astype(np.float32)
+        at = rng.standard_normal(buf.ally_tokens.shape[1:]).astype(np.float32)
+        am = np.ones(buf.ally_mask.shape[1:], dtype=np.float32)
+        et = rng.standard_normal(buf.enemy_tokens.shape[1:]).astype(np.float32)
+        em = np.ones(buf.enemy_mask.shape[1:], dtype=np.float32)
+        gv = rng.standard_normal(buf.global_vec.shape[1:]).astype(np.float32)
+        actm = np.ones(buf.action_masks.shape[1:], dtype=np.float32)
+        hin = np.zeros(buf.h_in.shape[1:], dtype=np.float32)
+        ctok = rng.standard_normal(buf.critic_tokens.shape[1:]).astype(np.float32)
+        cmsk = np.ones(buf.critic_mask.shape[1:], dtype=np.float32)
+        cglb = rng.standard_normal(buf.critic_global.shape[1:]).astype(np.float32)
+        acts = np.zeros(buf.actions.shape[1:], dtype=np.int64)
+        logp = np.full(buf.logp.shape[1:], -5.0, dtype=np.float32)
+        r_w = rng.uniform(-0.01, 0.01, size=(2,)).astype(np.float32)
+        r_h = np.zeros((2,), dtype=np.float32)
+        r_f = np.zeros((2,), dtype=np.float32)
+        val = np.zeros((2,), dtype=np.float32)
+        dn = np.zeros((2,), dtype=np.float32)
+        buf.add(sv, ter, at, am, et, em, gv, actm, hin, ctok, cmsk, cglb, acts, logp, r_w, r_h, r_f, val, dn)
+    buf.compute_gae(np.zeros((2,), dtype=np.float32), cfg.gamma, cfg.gae_lambda)
+
+    st = trainer.update(buf, progress_frac=0.1)
+    assert "actor_lr" in st and "kl_per_head" in st and "early_stopped" in st
+    assert cfg.auto_lr_min <= trainer.current_actor_lr <= cfg.auto_lr_max
+    # Random init actor has high entropy (> 0.55 ratio / > 2.2 total), so ceiling guard must cut ent_coef
+    assert trainer.current_ent_coef < 0.001, f"Expected entropy ceiling cut, got {trainer.current_ent_coef}"
+    assert cfg.auto_ent_min <= trainer.current_ent_coef <= cfg.auto_ent_max
+
+    # Verify full atomic state_dict round-trip (Auto-Pilot state + Adam moments)
+    sd = trainer.state_dict()
+    assert "auto_pilot_state" in sd
+    saved_lr = trainer.current_actor_lr
+    saved_ec = trainer.current_ent_coef
+    trainer.current_actor_lr = 9.9e-5
+    trainer.current_ent_coef = 0.0019
+    trainer.load_state_dict(sd)
+    assert abs(trainer.current_actor_lr - saved_lr) < 1e-12
+    assert abs(trainer.current_ent_coef - saved_ec) < 1e-12
+    assert abs(trainer.actor_opt.param_groups[0]["lr"] - saved_lr) < 1e-12
+
+    # Verify new CLI flags parse cleanly
+    from training.train_m4_kaggle import parse_args
+    import sys
+    old_argv = sys.argv
+    try:
+        sys.argv = [
+            "train_m4_kaggle.py", "--auto-pilot", "--target-kl-per-head", "0.0006",
+            "--max-wall-minutes", "55", "--relay-dir", "/tmp/test_relay",
+        ]
+        pa = parse_args()
+        assert pa.auto_pilot is True
+        assert abs(pa.target_kl_per_head - 0.0006) < 1e-9
+        assert abs(pa.max_wall_minutes - 55.0) < 1e-9
+        assert pa.relay_dir == "/tmp/test_relay"
+    finally:
+        sys.argv = old_argv
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1381,6 +1490,7 @@ def main() -> None:
     test_league_lite_pool_and_dual_team_slots()
     test_post_screen_ranking_and_cli()
     test_v2_c2_arch_tbptt_valuenorm_and_mixed_league()
+    test_v2_1_autopilot_and_relay()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1396,7 +1506,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_6_stuck_pen=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok v2_c2=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_6_stuck_pen=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok v2_c2=ok autopilot_relay=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

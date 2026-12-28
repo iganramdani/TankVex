@@ -762,6 +762,12 @@ def train_m4(args: argparse.Namespace) -> None:
         critic_use_attn=args.critic_use_attn,
         bptt_chunk_len=args.bptt_chunk_len,
         fix_value_norm=args.fix_value_norm,
+        auto_pilot=bool(args.auto_pilot),
+        target_kl_per_head=float(args.target_kl_per_head),
+        auto_lr_min=float(args.auto_lr_min),
+        auto_lr_max=float(args.auto_lr_max),
+        auto_ent_min=float(args.auto_ent_min),
+        auto_ent_max=float(args.auto_ent_max),
     )
 
     actor = TankActorNet(
@@ -779,19 +785,95 @@ def train_m4(args: argparse.Namespace) -> None:
     )
     trainer = MAPPOTrainer(actor, critic, cfg, device)
 
+    relay_latest_path: Optional[Path] = (
+        (Path(args.relay_dir) / "relay_latest.pt") if args.relay_dir else None
+    )
+    resumed_from_relay = False
+    relay_extra_snaps: List[Dict[str, Any]] = []
+    ap_best_anchor_wr = -1.0
+    ap_best_anchor_state: Optional[Dict[str, Any]] = None
+    ap_strikes = 0
+    ap_cooldown = 0
+    ap_rollbacks_used = 0
+
+    def _clone_state_cpu(sd: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in sd.items():
+            if isinstance(v, torch.Tensor):
+                out[k] = v.detach().cpu().clone()
+            elif isinstance(v, dict):
+                out[k] = _clone_state_cpu(v)
+            elif isinstance(v, list):
+                out[k] = [x.detach().cpu().clone() if isinstance(x, torch.Tensor) else copy.deepcopy(x) for x in v]
+            else:
+                out[k] = copy.deepcopy(v)
+        return out
+
+    def _save_relay_atomic(league_obj: Any) -> None:
+        if relay_latest_path is None:
+            return
+        relay_latest_path.parent.mkdir(parents=True, exist_ok=True)
+        learned_snaps: List[Dict[str, Any]] = []
+        if league_obj is not None and len(league_obj.snapshots) > 1:
+            for s_mod in league_obj.snapshots[1:]:
+                learned_snaps.append({k: v.detach().cpu() for k, v in s_mod.state_dict().items()})
+        payload = {
+            "trainer": trainer.state_dict(),
+            "ap_rollback": {
+                "best_anchor_wr": float(ap_best_anchor_wr),
+                "best_anchor_state": ap_best_anchor_state,
+                "strikes": int(ap_strikes),
+                "cooldown": int(ap_cooldown),
+                "rollbacks_used": int(ap_rollbacks_used),
+            },
+            "league_learned_snaps": learned_snaps,
+            "sim_commit": sim_commit,
+        }
+        tmp_path = relay_latest_path.with_suffix(".pt.tmp")
+        torch.save(payload, str(tmp_path))
+        os.replace(str(tmp_path), str(relay_latest_path))
+        print(
+            f"M4_RELAY_SAVED path={relay_latest_path} step={trainer.update_step} "
+            f"lr={trainer.current_actor_lr:.2e} ec={trainer.current_ent_coef:.5f} "
+            f"snaps={len(learned_snaps)}",
+            flush=True,
+        )
+
     if args.resume is not None:
         ckpt_path = Path(args.resume)
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {ckpt_path}")
         ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
-        trainer.load_state_dict(ckpt)
-        for pg in trainer.actor_opt.param_groups:
-            pg["lr"] = cfg.actor_lr
-        for pg in trainer.critic_opt.param_groups:
-            pg["lr"] = cfg.critic_lr
+        trainer.load_state_dict(ckpt["trainer"] if isinstance(ckpt, dict) and "trainer" in ckpt else ckpt)
+        if not cfg.auto_pilot:
+            for pg in trainer.actor_opt.param_groups:
+                pg["lr"] = cfg.actor_lr
+            for pg in trainer.critic_opt.param_groups:
+                pg["lr"] = cfg.critic_lr
+            trainer.current_actor_lr = float(cfg.actor_lr)
+            trainer.current_critic_lr = float(cfg.critic_lr)
         print(
             f"[m4] Resumed from {ckpt_path} at update_step={trainer.update_step} "
-            f"actor_lr={cfg.actor_lr:.2e} critic_lr={cfg.critic_lr:.2e}",
+            f"actor_lr={trainer.current_actor_lr:.2e} critic_lr={trainer.current_critic_lr:.2e}",
+            flush=True,
+        )
+    elif relay_latest_path is not None and relay_latest_path.is_file():
+        r_ckpt = torch.load(str(relay_latest_path), map_location=device, weights_only=False)
+        trainer.load_state_dict(r_ckpt["trainer"] if isinstance(r_ckpt, dict) and "trainer" in r_ckpt else r_ckpt)
+        rb = r_ckpt.get("ap_rollback") if isinstance(r_ckpt, dict) else None
+        if isinstance(rb, dict):
+            ap_best_anchor_wr = float(rb.get("best_anchor_wr", -1.0))
+            ap_best_anchor_state = rb.get("best_anchor_state")
+            ap_strikes = int(rb.get("strikes", 0))
+            ap_cooldown = int(rb.get("cooldown", 0))
+            ap_rollbacks_used = int(rb.get("rollbacks_used", 0))
+        if isinstance(r_ckpt, dict) and isinstance(r_ckpt.get("league_learned_snaps"), list):
+            relay_extra_snaps = r_ckpt["league_learned_snaps"]
+        resumed_from_relay = True
+        print(
+            f"M4_RELAY_RESUMED path={relay_latest_path} step={trainer.update_step} "
+            f"lr={trainer.current_actor_lr:.2e} ec={trainer.current_ent_coef:.5f} "
+            f"rollbacks={ap_rollbacks_used} extra_snaps={len(relay_extra_snaps)}",
             flush=True,
         )
 
@@ -828,7 +910,7 @@ def train_m4(args: argparse.Namespace) -> None:
             _print_trajectory_summary(trajectory_rows)
             return
 
-        if args.load_bc_ckpt is not None and args.resume is None:
+        if args.load_bc_ckpt is not None and args.resume is None and not resumed_from_relay:
             bc_path = Path(args.load_bc_ckpt)
             if not bc_path.is_file():
                 raise FileNotFoundError(f"BC checkpoint not found: {bc_path}")
@@ -854,7 +936,7 @@ def train_m4(args: argparse.Namespace) -> None:
             if args.bc_only:
                 _print_trajectory_summary(trajectory_rows)
                 return
-        elif cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None:
+        elif cfg.bc_steps > 0 and cfg.bc_epochs > 0 and args.resume is None and not resumed_from_relay:
             bc_personalities = parse_bc_personalities(args.bc_personalities)
             bc_p_str = ",".join(str(x) for x in bc_personalities)
             t_bc = time.perf_counter()
@@ -992,6 +1074,11 @@ def train_m4(args: argparse.Namespace) -> None:
         if league is not None and extra_init_actors:
             for ea in extra_init_actors:
                 league.add_snapshot(ea)
+        if league is not None and relay_extra_snaps:
+            for r_sd in relay_extra_snaps:
+                r_mod = TankActorNet.from_state_dict(r_sd).to(device)
+                r_mod.eval()
+                league.add_snapshot(r_mod)
             for ei in range(cfg.num_envs):
                 league.env_snap_idx[ei] = ei % len(league.snapshots)
         if league is not None:
@@ -1003,7 +1090,8 @@ def train_m4(args: argparse.Namespace) -> None:
 
         t_start = time.perf_counter()
         ep_stuck_pen_acc = np.zeros(cfg.num_envs, dtype=np.float32)
-        for upd in range(1, args.total_updates + 1):
+        start_upd = (trainer.update_step + 1) if resumed_from_relay else 1
+        for upd in range(start_upd, args.total_updates + 1):
             buf.reset()
             trainer.actor.eval()
             trainer.critic.eval()
@@ -1276,6 +1364,11 @@ def train_m4(args: argparse.Namespace) -> None:
             stk_trig_rate = r_stuck_trig_count / max(1, r_stuck_count)
             stk_cap_rate = ep_cap_hit_count / max(1, ep_done_count)
             pfsp_str = f" pfsp_wr={pfsp.format_wr()}" if pfsp is not None else ""
+            ap_str = (
+                f" lr={stats['actor_lr']:.2e} ec={stats['entropy_coef']:.5f} es={int(stats['early_stopped'])}"
+                if cfg.auto_pilot
+                else ""
+            )
             print(
                 f"M4_UPDATE step={int(stats['update_step'])} frozen={int(stats['actor_frozen'])} "
                 f"pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
@@ -1285,7 +1378,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 f"klbc={stats['kl_bc']:.4f}({stats['kl_bc_coef']:.3f}) "
                 f"ent={stats['entropy']:.3f} r_win={stats['r_win_mean']:.4f} "
                 f"r_hp={stats['r_hp_mean']:.4f} r_ff={stats['r_ff_mean']:.4f} "
-                f"r_stk={r_stk_mean:.5f} stk_trig={stk_trig_rate:.4f} stk_cap={stk_cap_rate:.3f}{pfsp_str} "
+                f"r_stk={r_stk_mean:.5f} stk_trig={stk_trig_rate:.4f} stk_cap={stk_cap_rate:.3f}{pfsp_str}{ap_str} "
                 f"env_steps_s={env_steps_per_s:.1f} elapsed_s={elapsed:.1f}",
                 flush=True,
             )
@@ -1374,6 +1467,61 @@ def train_m4(args: argparse.Namespace) -> None:
                     rec_u["vs_u200_wr"] = float(v_wr)
                     rec_u["vs_u200_draw"] = float(v_draw)
                 screen_records.append(rec_u)
+                if cfg.auto_pilot and int(stats["update_step"]) > cfg.critic_warmup_updates:
+                    eval_wr = float(metrics_u["aggregate_win_rate"])
+                    eval_stk = float(audit_u.get("stuck_rate", 0.0))
+                    if ap_cooldown > 0:
+                        ap_cooldown -= 1
+                    catastrophic = (
+                        ap_best_anchor_state is not None
+                        and (
+                            eval_wr < (ap_best_anchor_wr - float(args.auto_rollback_drop))
+                            or eval_stk > float(args.auto_rollback_stk)
+                        )
+                    )
+                    if catastrophic:
+                        ap_strikes += 1
+                        print(
+                            f"M4_AUTOPILOT_STRIKE step={int(stats['update_step'])} "
+                            f"strikes={ap_strikes}/2 wr={eval_wr:.3f} anchor_wr={ap_best_anchor_wr:.3f} "
+                            f"stk={eval_stk:.3f} cooldown={ap_cooldown}",
+                            flush=True,
+                        )
+                        if (
+                            ap_strikes >= 2
+                            and ap_cooldown == 0
+                            and ap_rollbacks_used < int(args.auto_rollback_max)
+                        ):
+                            trainer.load_state_dict(ap_best_anchor_state)
+                            trainer.current_actor_lr = max(
+                                cfg.auto_lr_min, trainer.current_actor_lr * 0.5
+                            )
+                            trainer.current_critic_lr = float(
+                                np.clip(
+                                    trainer.current_actor_lr * cfg.auto_critic_lr_ratio,
+                                    1e-4,
+                                    1e-3,
+                                )
+                            )
+                            trainer._set_actor_lr(trainer.current_actor_lr)
+                            trainer._set_critic_lr(trainer.current_critic_lr)
+                            ap_strikes = 0
+                            ap_cooldown = 2
+                            ap_rollbacks_used += 1
+                            print(
+                                f"M4_AUTOPILOT_ROLLBACK step={int(stats['update_step'])} "
+                                f"restored_anchor_wr={ap_best_anchor_wr:.3f} "
+                                f"new_lr={trainer.current_actor_lr:.2e} "
+                                f"rollbacks_used={ap_rollbacks_used}/{int(args.auto_rollback_max)}",
+                                flush=True,
+                            )
+                    else:
+                        ap_strikes = 0
+                        if eval_wr >= ap_best_anchor_wr and eval_stk <= 0.05:
+                            ap_best_anchor_wr = eval_wr
+                            ap_best_anchor_state = _clone_state_cpu(trainer.state_dict())
+                if relay_latest_path is not None:
+                    _save_relay_atomic(league)
                 if args.fail_fast_gates and upd < args.total_updates:
                     prune_reason = check_midrun_pruner_gate(audit_u, last_stats)
                     if prune_reason is not None:
@@ -1385,6 +1533,19 @@ def train_m4(args: argparse.Namespace) -> None:
                         _print_trajectory_summary(trajectory_rows)
                         sys.exit(2)
 
+            if args.max_wall_minutes > 0.0 and (time.perf_counter() - t_start) >= float(args.max_wall_minutes) * 60.0:
+                if relay_latest_path is not None:
+                    _save_relay_atomic(league)
+                print(
+                    f"M4_RELAY_WALL_STOP step={int(stats['update_step'])} "
+                    f"elapsed_m={(time.perf_counter() - t_start)/60.0:.2f} "
+                    f"limit_m={float(args.max_wall_minutes):.2f}",
+                    flush=True,
+                )
+                break
+
+        if relay_latest_path is not None and last_stats is not None:
+            _save_relay_atomic(league)
         _print_trajectory_summary(trajectory_rows)
         if int(args.post_screen_top_k) > 0 and screen_records:
             top_cands = rank_screen_candidates(
@@ -1737,6 +1898,18 @@ def parse_args() -> argparse.Namespace:
     # Optional post-training batched 2-sided screening (0 = disabled, backward-compatible)
     p.add_argument("--post-screen-top-k", type=int, default=0)
     p.add_argument("--post-screen-best-out", type=str, default=None)
+    # v2.1 opt-in Auto-Pilot 4-Layer Guards + Multi-Account Relay flags
+    p.add_argument("--auto-pilot", action="store_true")
+    p.add_argument("--target-kl-per-head", type=float, default=0.0006)
+    p.add_argument("--auto-lr-min", type=float, default=3e-5)
+    p.add_argument("--auto-lr-max", type=float, default=2.5e-4)
+    p.add_argument("--auto-ent-min", type=float, default=1e-4)
+    p.add_argument("--auto-ent-max", type=float, default=0.002)
+    p.add_argument("--auto-rollback-max", type=int, default=2)
+    p.add_argument("--auto-rollback-drop", type=float, default=0.20)
+    p.add_argument("--auto-rollback-stk", type=float, default=0.15)
+    p.add_argument("--max-wall-minutes", type=float, default=0.0)
+    p.add_argument("--relay-dir", type=str, default=None)
     return p.parse_args()
 
 

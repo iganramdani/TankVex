@@ -88,6 +88,19 @@ class MAPPOConfig:
     critic_use_attn: bool = False
     bptt_chunk_len: int = 0
     fix_value_norm: bool = False
+    # v2.1 opt-in Auto-Pilot 4-Layer Guards (all default OFF = exact v2.0 C2 behavior)
+    auto_pilot: bool = False
+    target_kl_per_head: float = 0.0006
+    auto_lr_min: float = 3e-5
+    auto_lr_max: float = 2.5e-4
+    auto_lr_factor: float = 1.2
+    auto_critic_lr_ratio: float = 4.0
+    kl_early_stop_mult: float = 2.5
+    auto_ent_min: float = 1e-4
+    auto_ent_max: float = 0.002
+    auto_ent_floor_ratio: float = 0.15
+    auto_ent_ceil_ratio: float = 0.55
+    auto_ent_total_ceil: float = 2.2
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -516,6 +529,10 @@ class MAPPOTrainer:
         self.ret_norm = RunningMeanStd()
         self.bc_actor: Optional[TankActorNet] = None
         self.update_step = 0
+        self.current_actor_lr = float(cfg.actor_lr)
+        self.current_critic_lr = float(cfg.critic_lr)
+        self.current_ent_coef = float(cfg.entropy_start)
+        self._head_max_ent = [math.log(float(d)) for d in HEAD_DIMS]
 
     def snapshot_bc_actor(self) -> None:
         """Freezes a deep copy of the current (u00000 BC) actor as Baker VPT KL anchor."""
@@ -542,6 +559,10 @@ class MAPPOTrainer:
         for pg in self.actor_opt.param_groups:
             pg["lr"] = lr
 
+    def _set_critic_lr(self, lr: float) -> None:
+        for pg in self.critic_opt.param_groups:
+            pg["lr"] = lr
+
     def predict_value(
         self,
         critic_tokens: torch.Tensor,
@@ -557,12 +578,14 @@ class MAPPOTrainer:
     def update(self, buf: RolloutBuffer, progress_frac: float = 0.0) -> Dict[str, float]:
         self.update_step += 1
         actor_frozen = self.update_step <= self.cfg.critic_warmup_updates
+        post_step = max(0, self.update_step - self.cfg.critic_warmup_updates)
         if not actor_frozen:
-            post_step = self.update_step - self.cfg.critic_warmup_updates
             if post_step <= self.cfg.post_warmup_updates:
-                self._set_actor_lr(self.cfg.actor_lr * self.cfg.post_warmup_actor_lr_scale)
+                self._set_actor_lr(self.current_actor_lr * self.cfg.post_warmup_actor_lr_scale)
             else:
-                self._set_actor_lr(self.cfg.actor_lr)
+                self._set_actor_lr(self.current_actor_lr)
+            if self.cfg.auto_pilot:
+                self._set_critic_lr(self.current_critic_lr)
 
         # Layer 0 Telemetry: Explained Variance of critic predictions vs rollout returns
         y_true = buf.returns.reshape(-1)
@@ -571,7 +594,11 @@ class MAPPOTrainer:
         explained_var = 0.0 if var_y < 1e-8 else float(1.0 - np.var(y_true - y_pred) / var_y)
 
         self.ret_norm.update(buf.returns)
-        ent_coef = self.current_entropy_coef(progress_frac)
+        ent_coef = (
+            float(np.clip(self.current_ent_coef, self.cfg.auto_ent_min, self.cfg.auto_ent_max))
+            if self.cfg.auto_pilot
+            else self.current_entropy_coef(progress_frac)
+        )
         kl_bc_coef = self.current_kl_bc_coef() if not actor_frozen else 0.0
         use_kl_bc = (not actor_frozen) and (kl_bc_coef > 0.0) and (self.bc_actor is not None)
 
@@ -650,11 +677,15 @@ class MAPPOTrainer:
         clip_fracs: List[float] = []
         vf_clip_fracs: List[float] = []
         approx_kls: List[float] = []
+        head_ent_sums = np.zeros((len(HEAD_DIMS),), dtype=np.float64)
+        head_ent_count = 0
+        early_stopped = False
         kl_bcs: List[float] = []
         actor_grad_norms: List[float] = []
         critic_grad_norms: List[float] = []
 
         for _ in range(self.cfg.ppo_epochs):
+            epoch_kls: List[float] = []
             np.random.shuffle(env_indices)
             if self.cfg.grad_accum_full_batch:
                 self.critic_opt.zero_grad(set_to_none=True)
@@ -915,10 +946,17 @@ class MAPPOTrainer:
                     cf = (((ratio - 1.0).abs() > self.cfg.clip_eps).float() * alive).sum() / mb_alive_sum
                     # Exact positive Schulman KL estimator: (r - 1) - log(r) >= 0
                     akl = (((ratio - 1.0) - log_ratio) * alive).sum() / mb_alive_sum
+                    if self.cfg.auto_pilot:
+                        for hi, d in enumerate(dists):
+                            h_ent_t = d.entropy().reshape(t_len, b_e, n_a)
+                            head_ent_sums[hi] += float(((h_ent_t * alive).sum() / mb_alive_sum).item())
+                        head_ent_count += 1
                 policy_losses.append(pg_report)
                 entropies.append(ent_report)
                 clip_fracs.append(float(cf.item()))
-                approx_kls.append(float(max(0.0, akl.item())))
+                akl_val = float(max(0.0, akl.item()))
+                approx_kls.append(akl_val)
+                epoch_kls.append(akl_val)
                 kl_bcs.append(kl_bc_val)
 
             if self.cfg.grad_accum_full_batch:
@@ -937,6 +975,47 @@ class MAPPOTrainer:
                     )
                     self.actor_opt.step()
                     actor_grad_norms.append(a_gn)
+
+            # Auto-Pilot Pillar 2: PPO epoch early stopping on per-head KL spike
+            if self.cfg.auto_pilot and (not actor_frozen) and epoch_kls:
+                ep_kl_ph = float(np.mean(epoch_kls)) / float(len(HEAD_DIMS))
+                if ep_kl_ph > self.cfg.kl_early_stop_mult * self.cfg.target_kl_per_head:
+                    early_stopped = True
+                    break
+
+        mean_kl = float(np.mean(approx_kls)) if approx_kls else 0.0
+        kl_per_head = mean_kl / float(len(HEAD_DIMS))
+        mean_ent = float(np.mean(entropies)) if entropies else 0.0
+        ent_min_ratio = 0.0
+        ent_max_ratio = 0.0
+        if self.cfg.auto_pilot and (not actor_frozen):
+            # Auto-Pilot Pillar 1: Per-head normalized KL-adaptive LR (per-update, post-warmup)
+            if post_step > self.cfg.post_warmup_updates and mean_kl > 0.0:
+                if kl_per_head > 2.0 * self.cfg.target_kl_per_head:
+                    self.current_actor_lr = max(
+                        self.cfg.auto_lr_min, self.current_actor_lr / self.cfg.auto_lr_factor
+                    )
+                elif kl_per_head < 0.5 * self.cfg.target_kl_per_head:
+                    self.current_actor_lr = min(
+                        self.cfg.auto_lr_max, self.current_actor_lr * self.cfg.auto_lr_factor
+                    )
+                self.current_critic_lr = float(
+                    np.clip(self.current_actor_lr * self.cfg.auto_critic_lr_ratio, 1e-4, 1e-3)
+                )
+                self._set_actor_lr(self.current_actor_lr)
+                self._set_critic_lr(self.current_critic_lr)
+            # Auto-Pilot Pillar 3: 2-sided per-head entropy band guard (ceiling priority)
+            if head_ent_count > 0:
+                ratios = [
+                    float((head_ent_sums[hi] / head_ent_count) / max(self._head_max_ent[hi], 1e-6))
+                    for hi in range(len(HEAD_DIMS))
+                ]
+                ent_min_ratio = float(min(ratios))
+                ent_max_ratio = float(max(ratios))
+                if ent_max_ratio > self.cfg.auto_ent_ceil_ratio or mean_ent > self.cfg.auto_ent_total_ceil:
+                    self.current_ent_coef = max(self.cfg.auto_ent_min, self.current_ent_coef * 0.75)
+                elif ent_min_ratio < self.cfg.auto_ent_floor_ratio:
+                    self.current_ent_coef = min(self.cfg.auto_ent_max, self.current_ent_coef * 1.25)
 
         return {
             "update_step": float(self.update_step),
@@ -957,6 +1036,12 @@ class MAPPOTrainer:
             "r_hp_mean": float(np.mean(buf.r_hp)),
             "r_ff_mean": float(np.mean(buf.r_ff)),
             "r_total_mean": float(np.mean(buf.rewards)),
+            "actor_lr": float(self.actor_opt.param_groups[0]["lr"]),
+            "critic_lr": float(self.critic_opt.param_groups[0]["lr"]),
+            "kl_per_head": kl_per_head,
+            "ent_min_ratio": ent_min_ratio,
+            "ent_max_ratio": ent_max_ratio,
+            "early_stopped": 1.0 if early_stopped else 0.0,
         }
 
     def state_dict(self) -> Dict[str, object]:
@@ -968,6 +1053,11 @@ class MAPPOTrainer:
             "critic_opt": self.critic_opt.state_dict(),
             "ret_norm": self.ret_norm.state_dict(),
             "update_step": self.update_step,
+            "auto_pilot_state": {
+                "current_actor_lr": float(self.current_actor_lr),
+                "current_critic_lr": float(self.current_critic_lr),
+                "current_ent_coef": float(self.current_ent_coef),
+            },
             "cfg": self.cfg.to_dict(),
         }
 
@@ -982,3 +1072,10 @@ class MAPPOTrainer:
         self.critic_opt.load_state_dict(ckpt["critic_opt"])
         self.ret_norm.load_state_dict(ckpt["ret_norm"])
         self.update_step = int(ckpt["update_step"])
+        ap = ckpt.get("auto_pilot_state")
+        if isinstance(ap, dict):
+            self.current_actor_lr = float(ap.get("current_actor_lr", self.cfg.actor_lr))
+            self.current_critic_lr = float(ap.get("current_critic_lr", self.cfg.critic_lr))
+            self.current_ent_coef = float(ap.get("current_ent_coef", self.cfg.entropy_start))
+            self._set_actor_lr(self.current_actor_lr)
+            self._set_critic_lr(self.current_critic_lr)
