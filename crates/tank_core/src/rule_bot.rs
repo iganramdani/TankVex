@@ -5,6 +5,7 @@ use crate::action::TankAction;
 use crate::fixed::{angle_diff_brads, atan2_brads};
 use crate::los::distance_mm;
 use crate::map::MapGrid;
+use crate::observation::select_top_k_enemies;
 use crate::state::WorldState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +45,7 @@ fn world_dir_to_move_dir(hull_brads: u16, desired_world_brads: u16) -> u8 {
 /// Computes a deterministic, fog-safe action for `tank_id` under `personality`.
 pub fn decide_action(
     state: &WorldState,
-    _map: &MapGrid,
+    map: &MapGrid,
     tank_id: usize,
     personality: RuleBotPersonality,
 ) -> TankAction {
@@ -57,13 +58,10 @@ pub fn decide_action(
     let my = state.y_mm[tank_id];
     let hull = state.hull_brads[tank_id];
 
-    // Find nearest known alive enemy using ONLY fog-of-war memory
+    // Find best known alive enemy via Top-K slots (1:1 with physics target_slot)
+    let (enemy_ids, enemy_count) = select_top_k_enemies(state, tank_id);
     let mut best_slot: Option<(u8, usize, i64, bool)> = None;
-    let mut slot = 0u8;
-    for i in 0..state.active_tanks {
-        if (state.team[i] & 1) as usize == my_team {
-            continue;
-        }
+    for (slot, &i) in enemy_ids.iter().enumerate().take(enemy_count) {
         if state.enemy_known[my_team][i]
             && state.enemy_last_alive[my_team][i]
             && !state.enemy_last_disabled[my_team][i]
@@ -72,49 +70,54 @@ pub fn decide_action(
             let ey = state.enemy_last_y_mm[my_team][i];
             let dist = distance_mm(mx, my, ex, ey);
             let vis = state.enemy_visible[my_team][i];
-            if best_slot.is_none_or(|(_, _, bd, bvis)| (vis && !bvis) || (vis == bvis && dist < bd))
-            {
-                best_slot = Some((slot, i, dist, vis));
-            }
+            best_slot = Some((slot as u8, i, dist, vis));
+            break;
         }
-        slot = slot.saturating_add(1);
     }
 
-    // Deterministic rot180-symmetric lane waypoints when no enemy is known yet
+    // Deterministic rot180-symmetric proportional lane waypoints on any map size
+    let w = map.width_mm as i64;
+    let h = map.height_mm as i64;
+    let px = |num: i64| ((w * num) / 1_000) as i32;
+    let py = |num: i64| ((h * num) / 1_000) as i32;
     let (wp_x, wp_y) = match personality {
         RuleBotPersonality::Flanker => {
+            let (x0, y0) = (px(820), py(620));
             if my_team == 0 {
-                (820_000, 620_000)
+                (x0, y0)
             } else {
-                (180_000, 380_000)
+                (map.width_mm - x0, map.height_mm - y0)
             }
         }
         RuleBotPersonality::Defensive => {
+            let (x0, y0) = (px(330), py(420));
             if my_team == 0 {
-                (330_000, 420_000)
+                (x0, y0)
             } else {
-                (670_000, 580_000)
+                (map.width_mm - x0, map.height_mm - y0)
             }
         }
         RuleBotPersonality::SniperOverwatch => {
+            let (x0, y0) = (px(320), py(500));
             if my_team == 0 {
-                (320_000, 500_000)
+                (x0, y0)
             } else {
-                (680_000, 500_000)
+                (map.width_mm - x0, map.height_mm - y0)
             }
         }
         RuleBotPersonality::Brawler => {
             // Bypass central_ruin via open valley corridor, then sweep across opponent half
+            let y_split = py(460);
             if my_team == 0 {
-                if my < 460_000 {
-                    (360_000, 520_000)
+                if my < y_split {
+                    (px(360), py(520))
                 } else {
-                    (640_000, 620_000)
+                    (px(640), py(620))
                 }
-            } else if my > 540_000 {
-                (640_000, 480_000)
+            } else if my > map.height_mm - y_split {
+                (map.width_mm - px(360), map.height_mm - py(520))
             } else {
-                (360_000, 380_000)
+                (map.width_mm - px(640), map.height_mm - py(620))
             }
         }
     };

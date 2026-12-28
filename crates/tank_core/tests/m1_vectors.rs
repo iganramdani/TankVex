@@ -128,9 +128,9 @@ fn test_p0_1_fog_of_war_no_omniscient_turret_aim() {
     let map_raw = include_str!("../../../assets/maps/dust_valley_v1.json");
     let map = MapGrid::from_json_str(map_raw).unwrap();
     let mut s = WorldState::new(42);
-    // Opposing spawns have blocked LOS via central_ruin
-    s.spawn_tank(0, TankClass::Medium, 450_000, 100_000, 0);
-    s.spawn_tank(1, TankClass::Medium, 450_000, 900_000, 32_768);
+    // Opposing spawns have blocked LOS via central_ruin (1500m map)
+    s.spawn_tank(0, TankClass::Medium, 750_000, 150_000, 0);
+    s.spawn_tank(1, TankClass::Medium, 750_000, 1_350_000, 32_768);
     let initial_turret = s.turret_brads[0];
     let acts = [
         TankAction {
@@ -163,11 +163,11 @@ fn test_p0_1_fog_of_war_no_omniscient_turret_aim() {
 fn test_p0_2_projectile_swept_terrain_no_tunneling() {
     let map_raw = include_str!("../../../assets/maps/dust_valley_v1.json");
     let map = MapGrid::from_json_str(map_raw).unwrap();
-    // central_ruin spans x=435_000..565_000, y=470_000..530_000 (60m thick); test thin 5m blocker segment
-    let t = map.swept_segment_first_blocker_t_q15(450_000, 465_000, 450_000, 491_000);
+    // Scaled central_ruin spans x=650_000..850_000, y=705_000..795_000 on 1500m map
+    let t = map.swept_segment_first_blocker_t_q15(680_000, 695_000, 680_000, 725_000);
     assert!(
         t.is_some(),
-        "Swept terrain raycast must catch blocker along 26 m step"
+        "Swept terrain raycast must catch blocker along 30 m step"
     );
 }
 
@@ -210,20 +210,20 @@ fn test_p0_4_los_cache_pair_invalidation_no_cross_corruption() {
     let map_raw = include_str!("../../../assets/maps/dust_valley_v1.json");
     let map = MapGrid::from_json_str(map_raw).unwrap();
     let mut cache = tank_core::los::LosCache::default();
-    let mut xs = [0i32; 20];
-    let mut ys = [0i32; 20];
-    xs[0] = 450_000;
-    ys[0] = 400_000; // south of central_ruin
-    xs[1] = 450_000;
-    ys[1] = 600_000; // north of central_ruin (blocked)
-    xs[2] = 450_000;
-    ys[2] = 410_000; // clear to tank 0
-    cache.sync_tank_cells(3, &xs, &ys);
+    let mut xs = [0i32; 40];
+    let mut ys = [0i32; 40];
+    xs[0] = 700_000;
+    ys[0] = 600_000; // south of central_ruin
+    xs[1] = 700_000;
+    ys[1] = 900_000; // north of central_ruin (blocked)
+    xs[2] = 700_000;
+    ys[2] = 610_000; // clear to tank 0
+    cache.sync_tank_cells(3, map.grid_w, map.grid_h, &xs, &ys);
     assert!(!cache.query_or_update(&map, 0, xs[0], ys[0], 1, xs[1], ys[1], false));
     assert!(cache.query_or_update(&map, 0, xs[0], ys[0], 2, xs[2], ys[2], false));
-    // Move tank 0 around central_ruin to open valley x=300_000 where LOS to tank 1 is clear
-    xs[0] = 300_000;
-    cache.sync_tank_cells(3, &xs, &ys);
+    // Move tank 0 around central_ruin to open valley x=500_000 where LOS to tank 1 is clear
+    xs[0] = 500_000;
+    cache.sync_tank_cells(3, map.grid_w, map.grid_h, &xs, &ys);
     // Query pair (0,2) FIRST, then pair (0,1) — pair (0,1) must NOT stay stale!
     let _ = cache.query_or_update(&map, 0, xs[0], ys[0], 2, xs[2], ys[2], false);
     assert!(
@@ -570,8 +570,8 @@ fn test_batch_b_obs_v1_3_continuous_probes_rot180_and_timing() {
     let map = MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json"))
         .expect("valid map");
     let mut state = WorldState::new(77);
-    let t0 = state.spawn_tank(0, TankClass::Medium, 150_000, 100_000, 16_384);
-    let t1 = state.spawn_tank(1, TankClass::Medium, 850_000, 900_000, 49_152);
+    let t0 = state.spawn_tank(0, TankClass::Medium, 225_000, 150_000, 16_384);
+    let t1 = state.spawn_tank(1, TankClass::Medium, 1_275_000, 1_350_000, 49_152);
     let mut ob0 = TankObservation::default();
     let mut ob1 = TankObservation::default();
     build_observation(&state, &map, t0, 2.0, 1.0, &mut ob0);
@@ -650,8 +650,8 @@ fn test_idle_exposure_45s_and_anti_dithering_reset() {
         MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap();
     let mut state = WorldState::new(9001);
     // Spawn two tanks far apart (behind central ridge, no LOS)
-    let a = state.spawn_tank(0, TankClass::Medium, 150_000, 150_000, 0);
-    let b = state.spawn_tank(1, TankClass::Medium, 850_000, 850_000, 32_768);
+    let a = state.spawn_tank(0, TankClass::Medium, 225_000, 225_000, 0);
+    let b = state.spawn_tank(1, TankClass::Medium, 1_275_000, 1_275_000, 32_768);
     let hold = [TankAction::default(); 2];
 
     // 1. Micro-wiggle (< 25m) must NOT reset idle_ticks
@@ -827,8 +827,8 @@ fn test_recon_radio_ping_defeats_corner_wiggle_after_60s() {
     map.spawn_teams(&mut state, 1, |_| TankClass::Medium);
     state.x_mm[0] = 50_000;
     state.y_mm[0] = 50_000;
-    state.x_mm[1] = 950_000;
-    state.y_mm[1] = 950_000;
+    state.x_mm[1] = 1_450_000;
+    state.y_mm[1] = 1_450_000;
     state.idle_anchor_x_mm[0] = state.x_mm[0];
     state.idle_anchor_y_mm[0] = state.y_mm[0];
     state.idle_anchor_x_mm[1] = state.x_mm[1];
@@ -837,10 +837,10 @@ fn test_recon_radio_ping_defeats_corner_wiggle_after_60s() {
     for t in 0..RECON_NO_COMBAT_TICKS {
         // Simulate wiggling >25m every 300 ticks so idle_ticks never reaches 1350
         if t % 300 == 299 {
-            state.x_mm[1] = if state.x_mm[1] > 900_000 {
-                860_000
+            state.x_mm[1] = if state.x_mm[1] > 1_400_000 {
+                1_360_000
             } else {
-                950_000
+                1_450_000
             };
         }
         step_world(&mut state, &map, &actions);
@@ -853,4 +853,208 @@ fn test_recon_radio_ping_defeats_corner_wiggle_after_60s() {
         state.enemy_visible[0][1] && state.enemy_visible[1][0],
         "Recon Radio Ping must expose both teams after RECON_NO_COMBAT_TICKS with zero combat hits"
     );
+}
+
+#[test]
+fn test_step16_20v20_top_k_slot_parity() {
+    use tank_core::observation::{
+        build_observation, select_top_k_allies, select_top_k_enemies, TankObservation,
+        MAX_ALLY_SLOTS, MAX_ENEMY_SLOTS,
+    };
+    use tank_core::physics::find_enemy_by_slot;
+
+    let map =
+        MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap();
+    let mut state = WorldState::new(2020);
+    map.spawn_teams(&mut state, 20, |i| match i % 3 {
+        0 => TankClass::Light,
+        1 => TankClass::Medium,
+        _ => TankClass::Heavy,
+    });
+    assert_eq!(state.active_tanks, 40);
+
+    // Mark all 20 Team-1 enemies known to Team 0 with mixed visible/stale/eliminated states
+    let mut enemy_idx = 0usize;
+    for i in 0..state.active_tanks {
+        if state.team[i] == 1 {
+            state.enemy_known[0][i] = true;
+            state.enemy_last_x_mm[0][i] = state.x_mm[i];
+            state.enemy_last_y_mm[0][i] = state.y_mm[i];
+            if enemy_idx < 6 {
+                state.enemy_visible[0][i] = true;
+                state.enemy_last_alive[0][i] = true;
+                state.enemy_last_disabled[0][i] = false;
+            } else if enemy_idx < 14 {
+                state.enemy_visible[0][i] = false;
+                state.enemy_last_alive[0][i] = true;
+                state.enemy_last_disabled[0][i] = false;
+            } else {
+                state.enemy_visible[0][i] = false;
+                state.enemy_last_alive[0][i] = false;
+                state.enemy_last_disabled[0][i] = false;
+            }
+            enemy_idx += 1;
+        }
+    }
+
+    let tank0 = 0usize;
+    let (ally_ids, ally_cnt) = select_top_k_allies(&state, tank0);
+    assert_eq!(ally_cnt, MAX_ALLY_SLOTS);
+    assert!(ally_ids
+        .iter()
+        .all(|&id| id != tank0 && state.team[id] == 0));
+
+    let (enemy_ids, enemy_cnt) = select_top_k_enemies(&state, tank0);
+    assert_eq!(enemy_cnt, MAX_ENEMY_SLOTS);
+
+    let mut obs = TankObservation::default();
+    build_observation(&state, &map, tank0, 2.0, 1.0, &mut obs);
+
+    for s in 0..MAX_ENEMY_SLOTS {
+        let resolved = find_enemy_by_slot(&state, tank0, s as u8);
+        assert_eq!(
+            resolved,
+            Some(enemy_ids[s]),
+            "find_enemy_by_slot({s}) must match select_top_k_enemies 1:1"
+        );
+        assert_eq!(obs.enemy_mask[s], 1);
+        let eid = enemy_ids[s];
+        let expected_vis = if state.enemy_visible[0][eid] {
+            1.0
+        } else {
+            0.0
+        };
+        assert_eq!(obs.enemy_tokens[s][3], expected_vis);
+        // First 6 slots must be visible alive enemies (rank 0)
+        if s < 6 {
+            assert_eq!(obs.enemy_tokens[s][3], 1.0);
+        }
+    }
+}
+
+#[test]
+fn test_step16_boundary_rough_terrain_speed_cap() {
+    let map =
+        MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap();
+    let mut s_mid = WorldState::new(301);
+    let mut s_edge = WorldState::new(301);
+    // Drive +Y (hull=16_384) in open interior vs <30m from left edge (x=15_000)
+    s_mid.spawn_tank(0, TankClass::Light, 750_000, 100_000, 16_384);
+    s_edge.spawn_tank(0, TankClass::Light, 15_000, 100_000, 16_384);
+    let drive = [TankAction {
+        move_dir: 0,
+        speed_level: 2,
+        target_slot: 10,
+        fire_cmd: 0,
+    }];
+    let init_hp = s_edge.hp[0];
+    for _ in 0..60 {
+        step_world(&mut s_mid, &map, &drive);
+        step_world(&mut s_edge, &map, &drive);
+    }
+    let spec = spec_for(TankClass::Light);
+    let expected_edge_cap = (spec.max_speed_mm_s * 100 * 55) / 10_000;
+    assert_eq!(s_mid.speed_mm_s[0], spec.max_speed_mm_s);
+    assert_eq!(s_edge.speed_mm_s[0], expected_edge_cap);
+    assert_eq!(
+        s_edge.hp[0], init_hp,
+        "Boundary rough terrain must cause zero damage"
+    );
+}
+
+#[test]
+fn test_step16_procedural_map_determinism_and_dynamic_3000m_smoke() {
+    use tank_core::map::{CELL_BLOCKER, CELL_FOREST};
+
+    // 1. Determinism + validity across 20 seeds at 1500m
+    for seed in 0..20u64 {
+        let m1 = MapGrid::generate_procedural(seed, 1_500_000, 1_500_000);
+        let m2 = MapGrid::generate_procedural(seed, 1_500_000, 1_500_000);
+        assert_eq!(m1.width_mm, 1_500_000);
+        assert_eq!(m1.height_mm, 1_500_000);
+        assert_eq!(m1.grid_w, 300);
+        assert_eq!(m1.grid_h, 300);
+        assert_eq!(
+            m1.cells, m2.cells,
+            "Procedural map seed {seed} not deterministic"
+        );
+        assert_eq!(m1.spawns.len(), 40);
+    }
+
+    // 2. Dynamic 3000m x 3000m map smoke test (validate_and_build + step_world + paint_circle_mm)
+    let mut big_map = MapGrid::generate_procedural(999, 3_000_000, 3_000_000);
+    assert_eq!(big_map.width_mm, 3_000_000);
+    assert_eq!(big_map.grid_w, 600);
+    assert_eq!(big_map.cells.len(), 600 * 600);
+
+    // Sandbox brush paint + clear
+    big_map.paint_circle_mm(
+        1_000_000,
+        1_000_000,
+        20_000,
+        CELL_FOREST | CELL_BLOCKER,
+        false,
+    );
+    assert_ne!(
+        big_map.cell_flags(200, 200) & (CELL_FOREST | CELL_BLOCKER),
+        0
+    );
+    big_map.paint_circle_mm(1_000_000, 1_000_000, 20_000, CELL_BLOCKER, true);
+    assert_eq!(big_map.cell_flags(200, 200) & CELL_BLOCKER, 0);
+    assert_ne!(big_map.cell_flags(200, 200) & CELL_FOREST, 0);
+
+    let mut state = WorldState::new(3000);
+    big_map.spawn_teams(&mut state, 20, |_| TankClass::Medium);
+    let acts = [TankAction {
+        move_dir: 0,
+        speed_level: 2,
+        target_slot: 10,
+        fire_cmd: 0,
+    }; 40];
+    for _ in 0..30 {
+        step_world(&mut state, &big_map, &acts);
+    }
+    assert_eq!(state.active_tanks, 40);
+    assert_eq!(state.tick, 30);
+}
+
+#[test]
+fn test_step16_1500m_rot180_observation_canonicalization() {
+    use tank_core::observation::{build_observation, TankObservation};
+    let maps = [
+        MapGrid::from_json_str(include_str!("../../../assets/maps/dust_valley_v1.json")).unwrap(),
+        MapGrid::from_json_str(include_str!(
+            "../../../assets/maps/dust_valley_v1_var1.json"
+        ))
+        .unwrap(),
+        MapGrid::from_json_str(include_str!(
+            "../../../assets/maps/dust_valley_v1_var2.json"
+        ))
+        .unwrap(),
+        MapGrid::generate_procedural(42, 1_500_000, 1_500_000),
+    ];
+    for map in &maps {
+        let mut s = WorldState::new(1500);
+        map.spawn_teams(&mut s, 20, |_| TankClass::Medium);
+        let mut ob0 = TankObservation::default();
+        let mut ob1 = TankObservation::default();
+        build_observation(&s, map, 0, 2.0, 1.0, &mut ob0);
+        build_observation(&s, map, 1, 2.0, 1.0, &mut ob1);
+        for k in 0..6 {
+            assert!(
+                (ob0.self_vec[k] - ob1.self_vec[k]).abs() < 1e-4,
+                "1500m rot180 mismatch on {} at self_vec[{k}]: {} vs {}",
+                map.map_id,
+                ob0.self_vec[k],
+                ob1.self_vec[k]
+            );
+        }
+        for p in 0..16 {
+            assert!(
+                (ob0.terrain_probes[p] - ob1.terrain_probes[p]).abs() < 1e-4,
+                "1500m rot180 terrain probe mismatch on {} at [{p}]",
+                map.map_id
+            );
+        }
+    }
 }

@@ -1,294 +1,476 @@
 {
   "map_id": "dust_valley_v1",
   "map_version": 1,
-  "width_mm": 1000000,
-  "height_mm": 1000000,
+  "width_mm": 1500000,
+  "height_mm": 1500000,
   "cell_size_mm": 5000,
-  "grid_w": 200,
-  "grid_h": 200,
+  "grid_w": 300,
+  "grid_h": 300,
   "symmetry": "rot180",
   "spawns": [
     {
       "team": 0,
       "slot": 0,
-      "x_mm": 450000,
-      "y_mm": 100000,
+      "x_mm": 660000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 1,
-      "x_mm": 550000,
-      "y_mm": 100000,
+      "x_mm": 180000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 2,
-      "x_mm": 475000,
-      "y_mm": 100000,
+      "x_mm": 1095000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 3,
-      "x_mm": 525000,
-      "y_mm": 100000,
+      "x_mm": 750000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 4,
-      "x_mm": 500000,
-      "y_mm": 100000,
+      "x_mm": 255000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 5,
-      "x_mm": 450000,
-      "y_mm": 80000,
+      "x_mm": 1170000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 6,
-      "x_mm": 550000,
-      "y_mm": 80000,
+      "x_mm": 840000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 7,
-      "x_mm": 475000,
-      "y_mm": 80000,
+      "x_mm": 330000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 8,
-      "x_mm": 525000,
-      "y_mm": 80000,
+      "x_mm": 1245000,
+      "y_mm": 180000,
       "heading_brads": 16384
     },
     {
       "team": 0,
       "slot": 9,
-      "x_mm": 500000,
-      "y_mm": 80000,
+      "x_mm": 660000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 10,
+      "x_mm": 405000,
+      "y_mm": 180000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 11,
+      "x_mm": 1320000,
+      "y_mm": 180000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 12,
+      "x_mm": 750000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 13,
+      "x_mm": 215000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 14,
+      "x_mm": 1135000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 15,
+      "x_mm": 840000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 16,
+      "x_mm": 290000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 17,
+      "x_mm": 1210000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 18,
+      "x_mm": 365000,
+      "y_mm": 120000,
+      "heading_brads": 16384
+    },
+    {
+      "team": 0,
+      "slot": 19,
+      "x_mm": 1285000,
+      "y_mm": 120000,
       "heading_brads": 16384
     },
     {
       "team": 1,
       "slot": 0,
-      "x_mm": 550000,
-      "y_mm": 900000,
+      "x_mm": 840000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 1,
-      "x_mm": 450000,
-      "y_mm": 900000,
+      "x_mm": 1320000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 2,
-      "x_mm": 525000,
-      "y_mm": 900000,
+      "x_mm": 405000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 3,
-      "x_mm": 475000,
-      "y_mm": 900000,
+      "x_mm": 750000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 4,
-      "x_mm": 500000,
-      "y_mm": 900000,
+      "x_mm": 1245000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 5,
-      "x_mm": 550000,
-      "y_mm": 920000,
+      "x_mm": 330000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 6,
-      "x_mm": 450000,
-      "y_mm": 920000,
+      "x_mm": 660000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 7,
-      "x_mm": 525000,
-      "y_mm": 920000,
+      "x_mm": 1170000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 8,
-      "x_mm": 475000,
-      "y_mm": 920000,
+      "x_mm": 255000,
+      "y_mm": 1320000,
       "heading_brads": 49152
     },
     {
       "team": 1,
       "slot": 9,
-      "x_mm": 500000,
-      "y_mm": 920000,
+      "x_mm": 840000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 10,
+      "x_mm": 1095000,
+      "y_mm": 1320000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 11,
+      "x_mm": 180000,
+      "y_mm": 1320000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 12,
+      "x_mm": 750000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 13,
+      "x_mm": 1285000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 14,
+      "x_mm": 365000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 15,
+      "x_mm": 660000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 16,
+      "x_mm": 1210000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 17,
+      "x_mm": 290000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 18,
+      "x_mm": 1135000,
+      "y_mm": 1380000,
+      "heading_brads": 49152
+    },
+    {
+      "team": 1,
+      "slot": 19,
+      "x_mm": 215000,
+      "y_mm": 1380000,
       "heading_brads": 49152
     }
   ],
   "obstacles": [
     {
-      "x_mm": 435000,
-      "y_mm": 470000,
-      "w_mm": 130000,
-      "h_mm": 60000,
+      "x_mm": 650000,
+      "y_mm": 705000,
+      "w_mm": 200000,
+      "h_mm": 90000,
       "kind": "central_ruin"
     },
     {
-      "x_mm": 220000,
-      "y_mm": 320000,
-      "w_mm": 40000,
-      "h_mm": 50000,
+      "x_mm": 330000,
+      "y_mm": 480000,
+      "w_mm": 60000,
+      "h_mm": 75000,
       "kind": "ridge_boulder"
     },
     {
-      "x_mm": 740000,
-      "y_mm": 630000,
-      "w_mm": 40000,
-      "h_mm": 50000,
+      "x_mm": 1110000,
+      "y_mm": 945000,
+      "w_mm": 60000,
+      "h_mm": 75000,
       "kind": "ridge_boulder"
     },
     {
-      "x_mm": 720000,
-      "y_mm": 260000,
-      "w_mm": 45000,
-      "h_mm": 45000,
-      "kind": "ruin_block"
-    },
-    {
-      "x_mm": 235000,
-      "y_mm": 695000,
-      "w_mm": 45000,
-      "h_mm": 45000,
+      "x_mm": 1080000,
+      "y_mm": 390000,
+      "w_mm": 70000,
+      "h_mm": 70000,
       "kind": "ruin_block"
     },
     {
       "x_mm": 350000,
-      "y_mm": 210000,
-      "w_mm": 35000,
-      "h_mm": 30000,
+      "y_mm": 1040000,
+      "w_mm": 70000,
+      "h_mm": 70000,
+      "kind": "ruin_block"
+    },
+    {
+      "x_mm": 525000,
+      "y_mm": 315000,
+      "w_mm": 50000,
+      "h_mm": 45000,
       "kind": "spawn_screen"
     },
     {
-      "x_mm": 615000,
-      "y_mm": 760000,
-      "w_mm": 35000,
-      "h_mm": 30000,
+      "x_mm": 925000,
+      "y_mm": 1140000,
+      "w_mm": 50000,
+      "h_mm": 45000,
       "kind": "spawn_screen"
+    },
+    {
+      "x_mm": 920000,
+      "y_mm": 1140000,
+      "w_mm": 50000,
+      "h_mm": 45000,
+      "kind": "spawn_screen"
+    },
+    {
+      "x_mm": 530000,
+      "y_mm": 315000,
+      "w_mm": 50000,
+      "h_mm": 45000,
+      "kind": "spawn_screen"
+    },
+    {
+      "x_mm": 120000,
+      "y_mm": 340000,
+      "w_mm": 495000,
+      "h_mm": 40000,
+      "kind": "platoon_spawn_screen_l"
+    },
+    {
+      "x_mm": 885000,
+      "y_mm": 1120000,
+      "w_mm": 495000,
+      "h_mm": 40000,
+      "kind": "platoon_spawn_screen_l"
+    },
+    {
+      "x_mm": 885000,
+      "y_mm": 340000,
+      "w_mm": 495000,
+      "h_mm": 40000,
+      "kind": "platoon_spawn_screen_r"
+    },
+    {
+      "x_mm": 120000,
+      "y_mm": 1120000,
+      "w_mm": 495000,
+      "h_mm": 40000,
+      "kind": "platoon_spawn_screen_r"
     }
   ],
   "cover": [
     {
-      "x_mm": 410000,
-      "y_mm": 360000,
-      "w_mm": 30000,
-      "h_mm": 20000,
-      "kind": "valley_berm"
-    },
-    {
-      "x_mm": 560000,
-      "y_mm": 620000,
-      "w_mm": 30000,
-      "h_mm": 20000,
-      "kind": "valley_berm"
-    },
-    {
-      "x_mm": 140000,
-      "y_mm": 420000,
-      "w_mm": 25000,
-      "h_mm": 40000,
-      "kind": "flank_gully_cover"
-    },
-    {
-      "x_mm": 835000,
+      "x_mm": 615000,
       "y_mm": 540000,
-      "w_mm": 25000,
-      "h_mm": 40000,
+      "w_mm": 45000,
+      "h_mm": 30000,
+      "kind": "valley_berm"
+    },
+    {
+      "x_mm": 840000,
+      "y_mm": 930000,
+      "w_mm": 45000,
+      "h_mm": 30000,
+      "kind": "valley_berm"
+    },
+    {
+      "x_mm": 210000,
+      "y_mm": 630000,
+      "w_mm": 40000,
+      "h_mm": 60000,
       "kind": "flank_gully_cover"
     },
     {
-      "x_mm": 640000,
-      "y_mm": 380000,
-      "w_mm": 30000,
-      "h_mm": 30000,
+      "x_mm": 1250000,
+      "y_mm": 810000,
+      "w_mm": 40000,
+      "h_mm": 60000,
+      "kind": "flank_gully_cover"
+    },
+    {
+      "x_mm": 960000,
+      "y_mm": 570000,
+      "w_mm": 45000,
+      "h_mm": 45000,
       "kind": "ruin_wall"
     },
     {
-      "x_mm": 330000,
-      "y_mm": 590000,
-      "w_mm": 30000,
-      "h_mm": 30000,
+      "x_mm": 495000,
+      "y_mm": 885000,
+      "w_mm": 45000,
+      "h_mm": 45000,
       "kind": "ruin_wall"
     }
   ],
   "forest": [
     {
-      "x_mm": 760000,
-      "y_mm": 340000,
-      "w_mm": 120000,
-      "h_mm": 140000,
+      "x_mm": 1140000,
+      "y_mm": 510000,
+      "w_mm": 180000,
+      "h_mm": 210000,
       "kind": "dense_forest"
     },
     {
-      "x_mm": 120000,
-      "y_mm": 520000,
-      "w_mm": 120000,
-      "h_mm": 140000,
+      "x_mm": 180000,
+      "y_mm": 780000,
+      "w_mm": 180000,
+      "h_mm": 210000,
       "kind": "dense_forest"
     },
     {
-      "x_mm": 620000,
-      "y_mm": 180000,
-      "w_mm": 90000,
-      "h_mm": 70000,
+      "x_mm": 930000,
+      "y_mm": 270000,
+      "w_mm": 135000,
+      "h_mm": 105000,
       "kind": "forest_approach"
     },
     {
-      "x_mm": 290000,
-      "y_mm": 750000,
-      "w_mm": 90000,
-      "h_mm": 70000,
+      "x_mm": 435000,
+      "y_mm": 1125000,
+      "w_mm": 135000,
+      "h_mm": 105000,
       "kind": "forest_approach"
     }
   ],
   "ridge": [
     {
-      "x_mm": 180000,
-      "y_mm": 380000,
-      "w_mm": 110000,
-      "h_mm": 110000,
+      "x_mm": 270000,
+      "y_mm": 570000,
+      "w_mm": 165000,
+      "h_mm": 165000,
       "kind": "heavy_ridge_crest"
     },
     {
-      "x_mm": 710000,
-      "y_mm": 510000,
-      "w_mm": 110000,
-      "h_mm": 110000,
+      "x_mm": 1065000,
+      "y_mm": 765000,
+      "w_mm": 165000,
+      "h_mm": 165000,
       "kind": "heavy_ridge_crest"
     }
   ],
-  "content_hash": "9ddb87876fb407b0271cbe9d5a3bc18b02f4efbb353e51cbbe2a4587237d5041"
+  "content_hash": "4187c16d7ac854d4a8c75657bc6a222980868bc34422ec266833a31d7c4d4cc1"
 }

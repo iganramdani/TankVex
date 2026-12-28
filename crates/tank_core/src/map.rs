@@ -1,13 +1,15 @@
-//! Deterministic Map v1 JSON loader, 200x200 terrain grid, and M1 map validator.
+//! Deterministic Map JSON loader, dynamic multi-size terrain grid, sandbox brush,
+//! procedural map generator, and M1 map validator.
 
+use crate::rng::Xoshiro256StarStar;
 use serde::Deserialize;
 use std::collections::VecDeque;
 
-pub const MAP_WIDTH_MM: i32 = 1_000_000;
-pub const MAP_HEIGHT_MM: i32 = 1_000_000;
+pub const DEFAULT_MAP_WIDTH_MM: i32 = 1_500_000;
+pub const DEFAULT_MAP_HEIGHT_MM: i32 = 1_500_000;
+pub const MIN_MAP_SIZE_MM: i32 = 1_000_000;
+pub const MAX_MAP_SIZE_MM: i32 = 5_000_000;
 pub const CELL_SIZE_MM: i32 = 5_000;
-pub const GRID_W: usize = 200;
-pub const GRID_H: usize = 200;
 
 pub const CELL_BLOCKER: u8 = 1 << 0;
 pub const CELL_COVER: u8 = 1 << 1;
@@ -54,8 +56,128 @@ pub struct MapJson {
 pub struct MapGrid {
     pub map_id: String,
     pub map_version: u32,
-    pub cells: Vec<u8>, // Fixed 200*200 = 40,000 bytes after init
+    pub width_mm: i32,
+    pub height_mm: i32,
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub cells: Vec<u8>,
     pub spawns: Vec<SpawnSpec>,
+}
+
+fn snap_cell_mm(val: i32) -> i32 {
+    (val / CELL_SIZE_MM) * CELL_SIZE_MM
+}
+
+fn build_3platoon_spawns(size_mm: i32) -> Vec<SpawnSpec> {
+    let s = size_mm as i64;
+    let y_front = snap_cell_mm(((s * 140) / 1_000) as i32).max(115_000);
+    let y_back = snap_cell_mm(y_front - 60_000).max(55_000);
+
+    // Left platoon (7), Center platoon (6), Right platoon (7) — all >= 50m pairwise spacing
+    let left_pts = [
+        (snap_cell_mm(((s * 120) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 170) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 220) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 270) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 145) / 1_000) as i32), y_back),
+        (snap_cell_mm(((s * 195) / 1_000) as i32), y_back),
+        (snap_cell_mm(((s * 245) / 1_000) as i32), y_back),
+    ];
+    let center_pts = [
+        (snap_cell_mm(((s * 440) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 500) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 560) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 440) / 1_000) as i32), y_back),
+        (snap_cell_mm(((s * 500) / 1_000) as i32), y_back),
+        (snap_cell_mm(((s * 560) / 1_000) as i32), y_back),
+    ];
+    let right_pts = [
+        (snap_cell_mm(((s * 730) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 780) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 830) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 880) / 1_000) as i32), y_front),
+        (snap_cell_mm(((s * 755) / 1_000) as i32), y_back),
+        (snap_cell_mm(((s * 805) / 1_000) as i32), y_back),
+        (snap_cell_mm(((s * 855) / 1_000) as i32), y_back),
+    ];
+
+    // Interleave slots 0..19 across Center, Left, Right so 10v10 and 20v20 both spread across 3 platoons
+    let mut team0_pts = Vec::with_capacity(20);
+    let (mut li, mut ci, mut ri) = (0usize, 0usize, 0usize);
+    while team0_pts.len() < 20 {
+        if ci < center_pts.len() {
+            team0_pts.push(center_pts[ci]);
+            ci += 1;
+        }
+        if li < left_pts.len() && team0_pts.len() < 20 {
+            team0_pts.push(left_pts[li]);
+            li += 1;
+        }
+        if ri < right_pts.len() && team0_pts.len() < 20 {
+            team0_pts.push(right_pts[ri]);
+            ri += 1;
+        }
+    }
+
+    let mut spawns = Vec::with_capacity(40);
+    for (slot, &(x, y)) in team0_pts.iter().enumerate() {
+        spawns.push(SpawnSpec {
+            team: 0,
+            slot: slot as u8,
+            x_mm: x,
+            y_mm: y,
+            heading_brads: 16_384,
+        });
+    }
+    for (slot, &(x, y)) in team0_pts.iter().enumerate() {
+        spawns.push(SpawnSpec {
+            team: 1,
+            slot: slot as u8,
+            x_mm: size_mm - x,
+            y_mm: size_mm - y,
+            heading_brads: 49_152,
+        });
+    }
+    spawns
+}
+
+fn push_rot180_pair(
+    zones: &mut Vec<RectZone>,
+    size_mm: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    kind: &str,
+) {
+    let rx = size_mm - (x + w);
+    let ry = size_mm - (y + h);
+    zones.push(RectZone {
+        x_mm: x,
+        y_mm: y,
+        w_mm: w,
+        h_mm: h,
+        kind: kind.to_string(),
+    });
+    if rx != x || ry != y {
+        zones.push(RectZone {
+            x_mm: rx,
+            y_mm: ry,
+            w_mm: w,
+            h_mm: h,
+            kind: kind.to_string(),
+        });
+    }
+}
+
+fn rect_near_spawns(spawns: &[SpawnSpec], x: i32, y: i32, w: i32, h: i32, margin: i32) -> bool {
+    let x0 = x - margin;
+    let y0 = y - margin;
+    let x1 = x + w + margin;
+    let y1 = y + h + margin;
+    spawns
+        .iter()
+        .any(|s| s.x_mm >= x0 && s.x_mm <= x1 && s.y_mm >= y0 && s.y_mm <= y1)
 }
 
 impl MapGrid {
@@ -65,11 +187,21 @@ impl MapGrid {
     }
 
     pub fn validate_and_build(m: &MapJson) -> Result<Self, String> {
-        if m.width_mm != MAP_WIDTH_MM || m.height_mm != MAP_HEIGHT_MM {
-            return Err("Map dimensions must be 1000000x1000000 mm".into());
+        if m.width_mm != m.height_mm || !(MIN_MAP_SIZE_MM..=MAX_MAP_SIZE_MM).contains(&m.width_mm) {
+            return Err(format!(
+                "Map must be square within {}..={} mm, got {}x{}",
+                MIN_MAP_SIZE_MM, MAX_MAP_SIZE_MM, m.width_mm, m.height_mm
+            ));
         }
-        if m.cell_size_mm != CELL_SIZE_MM || m.grid_w != GRID_W || m.grid_h != GRID_H {
-            return Err("Grid must be 200x200 at 5000 mm/cell".into());
+        if m.cell_size_mm != CELL_SIZE_MM || m.width_mm % CELL_SIZE_MM != 0 {
+            return Err("Cell size must be 5000 mm and evenly divide map dimensions".into());
+        }
+        let expected_grid = (m.width_mm / CELL_SIZE_MM) as usize;
+        if m.grid_w != expected_grid || m.grid_h != expected_grid {
+            return Err(format!(
+                "Grid must be {}x{} at 5000 mm/cell, got {}x{}",
+                expected_grid, expected_grid, m.grid_w, m.grid_h
+            ));
         }
         if m.symmetry != "rot180" {
             return Err("Map symmetry must be rot180".into());
@@ -78,8 +210,8 @@ impl MapGrid {
         // Verify rot180 symmetry for all zones
         for list in [&m.obstacles, &m.cover, &m.forest, &m.ridge] {
             for r in list {
-                let rx = MAP_WIDTH_MM - (r.x_mm + r.w_mm);
-                let ry = MAP_HEIGHT_MM - (r.y_mm + r.h_mm);
+                let rx = m.width_mm - (r.x_mm + r.w_mm);
+                let ry = m.height_mm - (r.y_mm + r.h_mm);
                 let found = list.iter().any(|o| {
                     o.x_mm == rx
                         && o.y_mm == ry
@@ -93,18 +225,20 @@ impl MapGrid {
             }
         }
 
-        let mut cells = vec![0u8; GRID_W * GRID_H];
+        let grid_w = m.grid_w;
+        let grid_h = m.grid_h;
+        let mut cells = vec![0u8; grid_w * grid_h];
         let mut stamp = |zones: &[RectZone], flag: u8| {
             for z in zones {
-                let gx0 = (z.x_mm / CELL_SIZE_MM).clamp(0, GRID_W as i32) as usize;
-                let gy0 = (z.y_mm / CELL_SIZE_MM).clamp(0, GRID_H as i32) as usize;
+                let gx0 = (z.x_mm / CELL_SIZE_MM).clamp(0, grid_w as i32) as usize;
+                let gy0 = (z.y_mm / CELL_SIZE_MM).clamp(0, grid_h as i32) as usize;
                 let gx1 = ((z.x_mm + z.w_mm + CELL_SIZE_MM - 1) / CELL_SIZE_MM)
-                    .clamp(0, GRID_W as i32) as usize;
+                    .clamp(0, grid_w as i32) as usize;
                 let gy1 = ((z.y_mm + z.h_mm + CELL_SIZE_MM - 1) / CELL_SIZE_MM)
-                    .clamp(0, GRID_H as i32) as usize;
+                    .clamp(0, grid_h as i32) as usize;
                 for gy in gy0..gy1 {
                     for gx in gx0..gx1 {
-                        cells[gy * GRID_W + gx] |= flag;
+                        cells[gy * grid_w + gx] |= flag;
                     }
                 }
             }
@@ -117,15 +251,26 @@ impl MapGrid {
         let grid = Self {
             map_id: m.map_id.clone(),
             map_version: m.map_version,
+            width_mm: m.width_mm,
+            height_mm: m.height_mm,
+            grid_w,
+            grid_h,
             cells,
             spawns: m.spawns.clone(),
         };
 
-        // Check spawn LOS blocked and >= 10m (2x2 cell) nav connectivity
+        // Check spawn validity, LOS blocked, and >= 10m (2x2 cell) nav connectivity
         let t0: Vec<&SpawnSpec> = m.spawns.iter().filter(|s| s.team == 0).collect();
         let t1: Vec<&SpawnSpec> = m.spawns.iter().filter(|s| s.team == 1).collect();
         if t0.is_empty() || t0.len() != t1.len() {
             return Err("Teams must have equal non-empty spawns".into());
+        }
+        for s in &m.spawns {
+            let gx = (s.x_mm / CELL_SIZE_MM).clamp(0, (grid_w - 1) as i32) as usize;
+            let gy = (s.y_mm / CELL_SIZE_MM).clamp(0, (grid_h - 1) as i32) as usize;
+            if grid.is_blocked_cell(gx, gy) {
+                return Err(format!("Spawn ({}, {}) overlaps obstacle", s.team, s.slot));
+            }
         }
         for a in &t0 {
             for b in &t1 {
@@ -141,9 +286,188 @@ impl MapGrid {
         Ok(grid)
     }
 
+    /// Zero-GC Sandbox brush helper for WorldBox-style live terrain painting.
+    pub fn paint_circle_mm(
+        &mut self,
+        cx_mm: i32,
+        cy_mm: i32,
+        radius_mm: i32,
+        flag: u8,
+        clear: bool,
+    ) {
+        if radius_mm <= 0 || self.grid_w == 0 || self.grid_h == 0 {
+            return;
+        }
+        let r = radius_mm as i64;
+        let r_sq = r * r;
+        let cx = cx_mm as i64;
+        let cy = cy_mm as i64;
+        let gx0 = ((cx_mm - radius_mm) / CELL_SIZE_MM).clamp(0, (self.grid_w - 1) as i32) as usize;
+        let gy0 = ((cy_mm - radius_mm) / CELL_SIZE_MM).clamp(0, (self.grid_h - 1) as i32) as usize;
+        let gx1 = ((cx_mm + radius_mm) / CELL_SIZE_MM).clamp(0, (self.grid_w - 1) as i32) as usize;
+        let gy1 = ((cy_mm + radius_mm) / CELL_SIZE_MM).clamp(0, (self.grid_h - 1) as i32) as usize;
+        for gy in gy0..=gy1 {
+            let cell_cy = (gy as i64) * (CELL_SIZE_MM as i64) + (CELL_SIZE_MM as i64 / 2);
+            let dy = cell_cy - cy;
+            let dy_sq = dy * dy;
+            let row = gy * self.grid_w;
+            for gx in gx0..=gx1 {
+                let cell_cx = (gx as i64) * (CELL_SIZE_MM as i64) + (CELL_SIZE_MM as i64 / 2);
+                let dx = cell_cx - cx;
+                if dx * dx + dy_sq <= r_sq {
+                    if clear {
+                        self.cells[row + gx] &= !flag;
+                    } else {
+                        self.cells[row + gx] |= flag;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deterministic rot180-symmetric procedural map generator (`map_id = 3`).
+    pub fn generate_procedural(seed: u64, width_mm: i32, height_mm: i32) -> Self {
+        let raw_size = width_mm
+            .max(height_mm)
+            .clamp(MIN_MAP_SIZE_MM, MAX_MAP_SIZE_MM);
+        let size_mm = snap_cell_mm(raw_size).max(MIN_MAP_SIZE_MM);
+        let grid_n = (size_mm / CELL_SIZE_MM) as usize;
+        let spawns = build_3platoon_spawns(size_mm);
+
+        let build_base_screens = |obs: &mut Vec<RectZone>| {
+            let s = size_mm as i64;
+            // Central blocker + symmetric spawn-screen blockers leaving wide >100m flank corridors
+            let cw = snap_cell_mm(((s * 240) / 1_000) as i32).max(40_000);
+            let ch = snap_cell_mm(((s * 45) / 1_000) as i32).max(20_000);
+            let cx = snap_cell_mm((size_mm - cw) / 2);
+            let cy = snap_cell_mm((size_mm - ch) / 2);
+            push_rot180_pair(obs, size_mm, cx, cy, cw, ch, "proc_central_ruin");
+
+            // Left & right spawn screens on Team 0 side (mirrored automatically to Team 1 side)
+            let sw = snap_cell_mm(((s * 340) / 1_000) as i32).max(60_000);
+            let sh = snap_cell_mm(((s * 30) / 1_000) as i32).max(15_000);
+            let sy = snap_cell_mm(((s * 255) / 1_000) as i32);
+            let lx = snap_cell_mm(((s * 80) / 1_000) as i32);
+            let rx = snap_cell_mm(((s * 580) / 1_000) as i32);
+            push_rot180_pair(obs, size_mm, lx, sy, sw, sh, "proc_spawn_screen_l");
+            push_rot180_pair(obs, size_mm, rx, sy, sw, sh, "proc_spawn_screen_r");
+        };
+
+        let mut rng = Xoshiro256StarStar::from_seed(seed ^ 0x5052_4f43_4d41_5033);
+        let s = size_mm as i64;
+        let spawn_margin = 65_000;
+
+        for _attempt in 0..16 {
+            let mut obstacles = Vec::new();
+            let mut cover = Vec::new();
+            let mut forest = Vec::new();
+            let mut ridge = Vec::new();
+            build_base_screens(&mut obstacles);
+
+            let rand_mm = |rng: &mut Xoshiro256StarStar, lo_pct: i64, hi_pct: i64| -> i32 {
+                let lo = ((s * lo_pct) / 1_000) as i32;
+                let hi = ((s * hi_pct) / 1_000) as i32;
+                let span = (hi - lo).max(CELL_SIZE_MM) as u64;
+                snap_cell_mm(lo + (rng.next_u64() % span) as i32)
+            };
+
+            // 4 symmetric obstacle pairs in mid-field
+            for _ in 0..4 {
+                let w = rand_mm(&mut rng, 30, 65).max(20_000);
+                let h = rand_mm(&mut rng, 30, 65).max(20_000);
+                let x = rand_mm(&mut rng, 100, 820)
+                    .min(size_mm - 90_000 - w)
+                    .max(90_000);
+                let y = rand_mm(&mut rng, 280, 480)
+                    .min(size_mm / 2 - h)
+                    .max(220_000);
+                if !rect_near_spawns(&spawns, x, y, w, h, spawn_margin) {
+                    push_rot180_pair(&mut obstacles, size_mm, x, y, w, h, "proc_boulder");
+                }
+            }
+            // 5 symmetric cover wall pairs
+            for _ in 0..5 {
+                let w = rand_mm(&mut rng, 20, 50).max(15_000);
+                let h = rand_mm(&mut rng, 20, 45).max(15_000);
+                let x = rand_mm(&mut rng, 80, 860)
+                    .min(size_mm - 70_000 - w)
+                    .max(70_000);
+                let y = rand_mm(&mut rng, 220, 490)
+                    .min(size_mm / 2 - h)
+                    .max(190_000);
+                push_rot180_pair(&mut cover, size_mm, x, y, w, h, "proc_cover");
+            }
+            // 3 symmetric dense forest pairs
+            for _ in 0..3 {
+                let w = rand_mm(&mut rng, 70, 140).max(40_000);
+                let h = rand_mm(&mut rng, 70, 140).max(40_000);
+                let x = rand_mm(&mut rng, 70, 780)
+                    .min(size_mm - 60_000 - w)
+                    .max(60_000);
+                let y = rand_mm(&mut rng, 190, 450)
+                    .min(size_mm / 2 - h)
+                    .max(170_000);
+                push_rot180_pair(&mut forest, size_mm, x, y, w, h, "proc_forest");
+            }
+            // 2 symmetric ridge pairs
+            for _ in 0..2 {
+                let w = rand_mm(&mut rng, 80, 130).max(45_000);
+                let h = rand_mm(&mut rng, 80, 130).max(45_000);
+                let x = rand_mm(&mut rng, 90, 780)
+                    .min(size_mm - 70_000 - w)
+                    .max(70_000);
+                let y = rand_mm(&mut rng, 240, 440)
+                    .min(size_mm / 2 - h)
+                    .max(200_000);
+                push_rot180_pair(&mut ridge, size_mm, x, y, w, h, "proc_ridge");
+            }
+
+            let candidate = MapJson {
+                map_id: format!("procedural_{}_{}", size_mm / 1_000, seed),
+                map_version: 2,
+                width_mm: size_mm,
+                height_mm: size_mm,
+                cell_size_mm: CELL_SIZE_MM,
+                grid_w: grid_n,
+                grid_h: grid_n,
+                symmetry: "rot180".to_string(),
+                spawns: spawns.clone(),
+                obstacles,
+                cover,
+                forest,
+                ridge,
+                content_hash: String::new(),
+            };
+            if let Ok(grid) = Self::validate_and_build(&candidate) {
+                return grid;
+            }
+        }
+
+        // Guaranteed-valid deterministic fallback layout
+        let mut fallback_obs = Vec::new();
+        build_base_screens(&mut fallback_obs);
+        let fallback = MapJson {
+            map_id: format!("procedural_fallback_{}_{}", size_mm / 1_000, seed),
+            map_version: 2,
+            width_mm: size_mm,
+            height_mm: size_mm,
+            cell_size_mm: CELL_SIZE_MM,
+            grid_w: grid_n,
+            grid_h: grid_n,
+            symmetry: "rot180".to_string(),
+            spawns,
+            obstacles: fallback_obs,
+            cover: Vec::new(),
+            forest: Vec::new(),
+            ridge: Vec::new(),
+            content_hash: String::new(),
+        };
+        Self::validate_and_build(&fallback).expect("fallback procedural map must be valid")
+    }
+
     #[inline]
     pub fn cell_flags(&self, gx: usize, gy: usize) -> u8 {
-        self.cells[gy * GRID_W + gx]
+        self.cells[gy * self.grid_w + gx]
     }
 
     #[inline]
@@ -153,12 +477,17 @@ impl MapGrid {
 
     /// Deterministic integer raycast LOS check across 5 m cells.
     pub fn has_clear_los_mm(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-        let steps = 400i64;
+        let max_delta = (x1 as i64 - x0 as i64)
+            .abs()
+            .max((y1 as i64 - y0 as i64).abs());
+        let steps = (max_delta / 2_500).max(1);
+        let max_gx = (self.grid_w - 1) as i64;
+        let max_gy = (self.grid_h - 1) as i64;
         for i in 0..=steps {
             let x = (x0 as i64) + ((x1 as i64 - x0 as i64) * i) / steps;
             let y = (y0 as i64) + ((y1 as i64 - y0 as i64) * i) / steps;
-            let gx = (x / CELL_SIZE_MM as i64).clamp(0, (GRID_W - 1) as i64) as usize;
-            let gy = (y / CELL_SIZE_MM as i64).clamp(0, (GRID_H - 1) as i64) as usize;
+            let gx = (x / CELL_SIZE_MM as i64).clamp(0, max_gx) as usize;
+            let gy = (y / CELL_SIZE_MM as i64).clamp(0, max_gy) as usize;
             if self.is_blocked_cell(gx, gy) {
                 return false;
             }
@@ -167,24 +496,26 @@ impl MapGrid {
     }
 
     pub fn connected_10m_corridor(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        let grid_w = self.grid_w;
+        let grid_h = self.grid_h;
         let passable_2x2 = |gx: usize, gy: usize| -> bool {
-            gx + 1 < GRID_W
-                && gy + 1 < GRID_H
+            gx + 1 < grid_w
+                && gy + 1 < grid_h
                 && !self.is_blocked_cell(gx, gy)
                 && !self.is_blocked_cell(gx + 1, gy)
                 && !self.is_blocked_cell(gx, gy + 1)
                 && !self.is_blocked_cell(gx + 1, gy + 1)
         };
-        let sx = (x0 / CELL_SIZE_MM).clamp(0, (GRID_W - 2) as i32) as usize;
-        let sy = (y0 / CELL_SIZE_MM).clamp(0, (GRID_H - 2) as i32) as usize;
-        let tx = (x1 / CELL_SIZE_MM).clamp(0, (GRID_W - 2) as i32) as usize;
-        let ty = (y1 / CELL_SIZE_MM).clamp(0, (GRID_H - 2) as i32) as usize;
+        let sx = (x0 / CELL_SIZE_MM).clamp(0, (grid_w - 2) as i32) as usize;
+        let sy = (y0 / CELL_SIZE_MM).clamp(0, (grid_h - 2) as i32) as usize;
+        let tx = (x1 / CELL_SIZE_MM).clamp(0, (grid_w - 2) as i32) as usize;
+        let ty = (y1 / CELL_SIZE_MM).clamp(0, (grid_h - 2) as i32) as usize;
         if !passable_2x2(sx, sy) || !passable_2x2(tx, ty) {
             return false;
         }
-        let mut visited = vec![false; GRID_W * GRID_H];
+        let mut visited = vec![false; grid_w * grid_h];
         let mut q = VecDeque::new();
-        visited[sy * GRID_W + sx] = true;
+        visited[sy * grid_w + sx] = true;
         q.push_back((sx, sy));
         while let Some((cx, cy)) = q.pop_front() {
             if cx == tx && cy == ty {
@@ -195,12 +526,12 @@ impl MapGrid {
                 let ny = cy as isize + dy;
                 if nx >= 0 && ny >= 0 {
                     let (ux, uy) = (nx as usize, ny as usize);
-                    if ux + 1 < GRID_W
-                        && uy + 1 < GRID_H
-                        && !visited[uy * GRID_W + ux]
+                    if ux + 1 < grid_w
+                        && uy + 1 < grid_h
+                        && !visited[uy * grid_w + ux]
                         && passable_2x2(ux, uy)
                     {
-                        visited[uy * GRID_W + ux] = true;
+                        visited[uy * grid_w + ux] = true;
                         q.push_back((ux, uy));
                     }
                 }
@@ -220,14 +551,16 @@ impl MapGrid {
     ) -> Option<i64> {
         let max_delta = (x1 - x0).abs().max((y1 - y0).abs());
         let steps = (max_delta / 1_000).max(1);
+        let max_gx = (self.grid_w - 1) as i64;
+        let max_gy = (self.grid_h - 1) as i64;
         for i in 0..=steps {
             let x = x0 + ((x1 - x0) * i) / steps;
             let y = y0 + ((y1 - y0) * i) / steps;
-            if x < 0 || x >= MAP_WIDTH_MM as i64 || y < 0 || y >= MAP_HEIGHT_MM as i64 {
+            if x < 0 || x >= self.width_mm as i64 || y < 0 || y >= self.height_mm as i64 {
                 return Some((i * 32_768) / steps);
             }
-            let gx = (x / CELL_SIZE_MM as i64).clamp(0, (GRID_W - 1) as i64) as usize;
-            let gy = (y / CELL_SIZE_MM as i64).clamp(0, (GRID_H - 1) as i64) as usize;
+            let gx = (x / CELL_SIZE_MM as i64).clamp(0, max_gx) as usize;
+            let gy = (y / CELL_SIZE_MM as i64).clamp(0, max_gy) as usize;
             if self.is_blocked_cell(gx, gy) {
                 return Some((i * 32_768) / steps);
             }
