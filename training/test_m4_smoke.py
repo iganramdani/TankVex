@@ -673,7 +673,7 @@ def test_v3_1_live_ffi_bc_and_mappo() -> None:
                     torch.as_tensor(c_tok), torch.as_tensor(c_msk), torch.as_tensor(c_glb)
                 ).squeeze(-1)
             act_np = act_t.numpy().reshape(cfg.num_envs, cfg.n_per_team, 4)
-            full_actions = np.zeros((cfg.num_envs, 20, 4), dtype=np.uint8)
+            full_actions = np.zeros((cfg.num_envs, int(vec.envs[0].layout.max_tanks), 4), dtype=np.uint8)
             for ei, env in enumerate(vec.envs):
                 full_actions[ei] = env.rule_bot_actions(personality_mode=1 + (ei % 4))
                 full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
@@ -1463,6 +1463,273 @@ def test_v2_1_autopilot_and_relay() -> None:
         sys.argv = old_argv
 
 
+def test_step16_hflip_involution_geometry_and_20v20_procedural_onnx() -> None:
+    """STEP_16 gate: HFlip involution, geometric X-mirror equivalence, 20v20 procedural PPO + gauntlet + ONNX parity."""
+    import copy
+    import math
+    import tempfile
+
+    from training.env_ffi import TankVexVecEnv
+    from training.eval_gauntlet import evaluate_gauntlet
+    from training.mappo import (
+        apply_horizontal_flip_actions,
+        apply_horizontal_flip_obs_and_actions,
+        sample_masked_actions,
+    )
+    from training.models import (
+        ACTION_MASK_DIM,
+        ALLY_TOKEN_DIM,
+        CRITIC_TOKEN_DIM,
+        ENEMY_TOKEN_DIM,
+        GLOBAL_DIM,
+        MAX_ALLY_SLOTS,
+        MAX_ENEMY_SLOTS,
+        SELF_DIM,
+        TERRAIN_DIM,
+        count_parameters,
+    )
+
+    rng = np.random.default_rng(1616)
+
+    # (a) Exact involution hflip(hflip(obs, mask, act)) == (obs, mask, act) to 1e-6
+    sv = rng.uniform(-1.0, 1.0, size=(2, 20, SELF_DIM)).astype(np.float32)
+    sv[..., 0] = rng.uniform(0.0, 1.0, size=(2, 20)).astype(np.float32)
+    ter = rng.uniform(0.0, 1.0, size=(2, 20, TERRAIN_DIM)).astype(np.float32)
+    at = rng.uniform(-1.0, 1.0, size=(2, 20, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM)).astype(np.float32)
+    et = rng.uniform(-1.0, 1.0, size=(2, 20, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM)).astype(np.float32)
+    am = rng.integers(0, 2, size=(2, 20, ACTION_MASK_DIM)).astype(np.float32)
+    ct = rng.uniform(-1.0, 1.0, size=(2, 40, CRITIC_TOKEN_DIM)).astype(np.float32)
+    cm = np.ones((2, 40), dtype=np.float32)
+    cm[:, 30:] = 0.0
+    ct[:, 30:, :] = 0.0
+    act = np.stack(
+        [
+            rng.integers(0, 9, size=(2, 20)),
+            rng.integers(0, 3, size=(2, 20)),
+            rng.integers(0, 12, size=(2, 20)),
+            rng.integers(0, 2, size=(2, 20)),
+        ],
+        axis=-1,
+    ).astype(np.int64)
+
+    f1 = apply_horizontal_flip_obs_and_actions(sv, ter, at, et, am, ct, cm, act)
+    f2 = apply_horizontal_flip_obs_and_actions(
+        f1["self_vec"],
+        f1["terrain"],
+        f1["ally_tokens"],
+        f1["enemy_tokens"],
+        f1["action_masks"],
+        f1["critic_tokens"],
+        cm,
+        f1["actions"],
+    )
+    assert np.max(np.abs(f2["self_vec"] - sv)) < 1e-6
+    assert np.max(np.abs(f2["terrain"] - ter)) < 1e-6
+    assert np.max(np.abs(f2["ally_tokens"] - at)) < 1e-6
+    assert np.max(np.abs(f2["enemy_tokens"] - et)) < 1e-6
+    assert np.max(np.abs(f2["action_masks"] - am)) < 1e-6
+    assert np.max(np.abs(f2["critic_tokens"] - ct)) < 1e-6
+    assert np.array_equal(f2["actions"], act)
+    assert np.array_equal(apply_horizontal_flip_actions(apply_horizontal_flip_actions(act)), act)
+    # Inactive padded critic tokens stay exact 0.0
+    assert float(np.abs(f1["critic_tokens"][:, 30:, :]).max()) == 0.0
+
+    # (b) Geometric equivalence against a true X-mirrored 2D state
+    def _build_geom_obs(mx: float, my: float, hull: float, turret: float, ax: float, ay: float, ahull: float, ex: float, ey: float, ehull: float):
+        sv_g = np.zeros((1, SELF_DIM), dtype=np.float32)
+        sv_g[0, 0] = mx
+        sv_g[0, 1] = my
+        sv_g[0, 2] = math.cos(hull)
+        sv_g[0, 3] = math.sin(hull)
+        sv_g[0, 4] = math.cos(turret)
+        sv_g[0, 5] = math.sin(turret)
+        diff = ((turret - hull + math.pi) % (2.0 * math.pi)) - math.pi
+        sv_g[0, 6] = diff / math.pi
+
+        ter_g = np.zeros((1, TERRAIN_DIM), dtype=np.float32)
+        for d in range(8):
+            ang = hull + d * (math.pi / 4.0)
+            # Synthetic distance to vertical wall x=0 or x=1
+            cx = math.cos(ang)
+            if abs(cx) < 1e-6:
+                dist_x = 1.0
+            elif cx > 0:
+                dist_x = (1.0 - mx) / cx
+            else:
+                dist_x = -mx / cx
+            ter_g[0, 2 * d] = min(1.0, dist_x)
+            ter_g[0, 2 * d + 1] = max(0.0, 1.0 - dist_x)
+
+        at_g = np.zeros((1, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM), dtype=np.float32)
+        dx_a, dy_a = ax - mx, ay - my
+        at_g[0, 0, 0] = dx_a * math.cos(hull) + dy_a * math.sin(hull)
+        at_g[0, 0, 1] = -dx_a * math.sin(hull) + dy_a * math.cos(hull)
+        at_g[0, 0, 2] = math.hypot(dx_a, dy_a)
+        at_g[0, 0, 3] = math.cos(ahull)
+        at_g[0, 0, 4] = math.sin(ahull)
+
+        et_g = np.zeros((1, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM), dtype=np.float32)
+        dx_e, dy_e = ex - mx, ey - my
+        et_g[0, 0, 0] = dx_e * math.cos(hull) + dy_e * math.sin(hull)
+        et_g[0, 0, 1] = -dx_e * math.sin(hull) + dy_e * math.cos(hull)
+        et_g[0, 0, 2] = math.hypot(dx_e, dy_e)
+        et_g[0, 0, 6] = math.cos(ehull)
+        et_g[0, 0, 7] = math.sin(ehull)
+
+        ct_g = np.zeros((1, 40, CRITIC_TOKEN_DIM), dtype=np.float32)
+        ct_g[0, 0, :6] = [mx, my, math.cos(hull), math.sin(hull), math.cos(turret), math.sin(turret)]
+        cm_g = np.zeros((1, 40), dtype=np.float32)
+        cm_g[0, 0] = 1.0
+        am_g = np.ones((1, ACTION_MASK_DIM), dtype=np.float32)
+        return sv_g, ter_g, at_g, et_g, am_g, ct_g, cm_g
+
+    orig = _build_geom_obs(0.27, 0.35, 0.62, 1.15, 0.41, 0.58, -0.4, 0.72, 0.81, 2.3)
+    mirr = _build_geom_obs(
+        1.0 - 0.27, 0.35, math.pi - 0.62, math.pi - 1.15,
+        1.0 - 0.41, 0.58, math.pi - (-0.4),
+        1.0 - 0.72, 0.81, math.pi - 2.3,
+    )
+    fl_orig = apply_horizontal_flip_obs_and_actions(*orig)
+    assert np.max(np.abs(fl_orig["self_vec"] - mirr[0])) < 1e-5
+    assert np.max(np.abs(fl_orig["terrain"] - mirr[1])) < 1e-5
+    assert np.max(np.abs(fl_orig["ally_tokens"] - mirr[2])) < 1e-5
+    assert np.max(np.abs(fl_orig["enemy_tokens"] - mirr[3])) < 1e-5
+    assert np.max(np.abs(fl_orig["critic_tokens"] - mirr[5])) < 1e-5
+
+    # (c) 20v20 (n_per_team=20, map_id=3 procedural) rollout + PPO update + eval_gauntlet + ONNX parity
+    actor_c2 = TankActorNet(
+        entity_dim=64, hidden_dim=256, use_cross_attn=True, attn_heads=4, entity_layer_norm=True
+    )
+    assert count_parameters(actor_c2)["total"] == 565_648
+    critic_c2 = TankCentralCriticNet(entity_dim=64, hidden_dim=256, use_attn=True, attn_heads=4)
+
+    # Verify CentralCritic accepts [B, 40, CRITIC_TOKEN_DIM] and loads weights cleanly with strict=True
+    c_sd = copy.deepcopy(critic_c2.state_dict())
+    critic_c2_reloaded = TankCentralCriticNet(entity_dim=64, hidden_dim=256, use_attn=True, attn_heads=4)
+    critic_c2_reloaded.load_state_dict(c_sd, strict=True)
+    with torch.no_grad():
+        v40 = critic_c2_reloaded(
+            torch.zeros((2, 40, CRITIC_TOKEN_DIM)),
+            torch.ones((2, 40)),
+            torch.zeros((2, GLOBAL_DIM)),
+        )
+    assert v40.shape == (2, 1) and torch.isfinite(v40).all()
+
+    if default_lib_path(REPO_ROOT).exists():
+        cfg = MAPPOConfig(
+            num_envs=2,
+            n_per_team=20,
+            rollout_steps=4,
+            ppo_epochs=1,
+            num_minibatches=1,
+            entity_dim=64,
+            hidden_dim=256,
+            use_cross_attn=True,
+            entity_layer_norm=True,
+            critic_use_attn=True,
+            critic_hidden_dim=256,
+            critic_warmup_updates=0,
+        )
+        trainer = MAPPOTrainer(actor_c2, critic_c2, cfg, torch.device("cpu"))
+        vec = TankVexVecEnv(num_envs=2, map_ids=[3, 3])
+        try:
+            max_tanks = int(vec.envs[0].layout.max_tanks)
+            assert max_tanks == 40
+            buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim, max_tanks=max_tanks)
+            env_teams, my_slots, my_rep_slot = build_team_slots(2, 20, mirror_teams=True)
+            obs, infos = vec.reset(seeds=[901, 902], map_ids=[3, 3], comp_mode=0, n_per_team=20)
+            assert infos[0]["active_tanks"] == 40 and infos[0]["metadata"].map_id == "procedural_1500m"
+            h_state = torch.zeros((2, 20, 256), dtype=torch.float32)
+            env_idx_1d = np.arange(2, dtype=np.int64)
+            for _ in range(cfg.rollout_steps):
+                s_vec, ter, a_tok, a_msk, e_tok, e_msk, g_vec, act_msk = slice_team_obs(obs, my_slots)
+                c_msk = obs["critic_mask"].astype(np.float32)
+                c_tok = obs["critic_tokens"].copy()
+                # Flip env 1 to test HFlip coherence inside rollout
+                fl = apply_horizontal_flip_obs_and_actions(
+                    s_vec[1], ter[1], a_tok[1], e_tok[1], act_msk[1], c_tok[1], c_msk[1]
+                )
+                s_vec[1], ter[1], a_tok[1], e_tok[1], act_msk[1], c_tok[1] = (
+                    fl["self_vec"], fl["terrain"], fl["ally_tokens"], fl["enemy_tokens"], fl["action_masks"], fl["critic_tokens"]
+                )
+                c_glb = obs["global_vec"][env_idx_1d, my_rep_slot]
+                with torch.no_grad():
+                    b_a = 2 * 20
+                    act_t, logp_t, _, h_next = sample_masked_actions(
+                        trainer.actor,
+                        {
+                            "self_vec": torch.as_tensor(s_vec).reshape(b_a, -1),
+                            "terrain": torch.as_tensor(ter).reshape(b_a, -1),
+                            "ally_tokens": torch.as_tensor(a_tok).reshape(b_a, MAX_ALLY_SLOTS, ALLY_TOKEN_DIM),
+                            "ally_mask": torch.as_tensor(a_msk).reshape(b_a, -1),
+                            "enemy_tokens": torch.as_tensor(e_tok).reshape(b_a, MAX_ENEMY_SLOTS, ENEMY_TOKEN_DIM),
+                            "enemy_mask": torch.as_tensor(e_msk).reshape(b_a, -1),
+                            "global_vec": torch.as_tensor(g_vec).reshape(b_a, -1),
+                            "action_masks": torch.as_tensor(act_msk).reshape(b_a, -1),
+                        },
+                        h_state.reshape(b_a, 256),
+                    )
+                    val_t = trainer.predict_value(
+                        torch.as_tensor(c_tok), torch.as_tensor(c_msk), torch.as_tensor(c_glb)
+                    )
+                act_np = act_t.numpy().reshape(2, 20, 4)
+                env_act = act_np.astype(np.uint8)
+                env_act[1] = apply_horizontal_flip_actions(env_act[1])
+                full_actions = np.zeros((2, max_tanks, 4), dtype=np.uint8)
+                for ei, env in enumerate(vec.envs):
+                    full_actions[ei] = env.rule_bot_actions(personality_mode=1)
+                    full_actions[ei, my_slots[ei]] = env_act[ei]
+                next_obs, rew, dones, _ = vec.step(full_actions, ticks_per_step=6)
+                buf.add(
+                    self_vec=s_vec, terrain=ter, ally_tokens=a_tok, ally_mask=a_msk,
+                    enemy_tokens=e_tok, enemy_mask=e_msk, global_vec=g_vec, action_masks=act_msk,
+                    h_in=h_state.numpy(), critic_tokens=c_tok, critic_mask=c_msk, critic_global=c_glb,
+                    actions=act_np, logp=logp_t.numpy().reshape(2, 20),
+                    r_win=rew["r_win"][env_idx_1d, my_rep_slot],
+                    r_hp=rew["r_hp"][env_idx_1d, my_rep_slot],
+                    r_ff=rew["r_ff"][env_idx_1d, my_rep_slot],
+                    values=val_t.numpy(), dones=dones.astype(np.float32),
+                )
+                h_state = h_next.reshape(2, 20, 256)
+                obs = next_obs
+            buf.compute_gae(np.zeros((2,), dtype=np.float32), cfg.gamma, cfg.gae_lambda)
+            st = trainer.update(buf, progress_frac=0.1)
+            assert np.isfinite(st["value_loss"]) and np.isfinite(st["policy_loss"])
+
+            # Gauntlet smoke at 20v20 with wall_lt50m_pct telemetry
+            metrics, audit, _ = evaluate_gauntlet(
+                actor=trainer.actor,
+                device=torch.device("cpu"),
+                seeds=(1001,),
+                n_per_team=20,
+                batch_size=4,
+            )
+            assert metrics["n_per_team"] == 20
+            assert "wall_lt50m_pct" in audit and 0.0 <= audit["wall_lt50m_pct"] <= 100.0
+        finally:
+            vec.close()
+
+        # ONNX export parity check (max_abs_diff < 1e-4 & 100% argmax match)
+        import onnxruntime as ort
+        from training.export_onnx import export_and_benchmark, make_dummy_inputs
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            onnx_p = Path(tmpd) / "tank_actor_c2_b20.onnx"
+            res = export_and_benchmark(onnx_p, batch_size=20, iters=5, warmup=2, actor=trainer.actor)
+            assert res["max_abs_diff"] < 1e-4
+            sess = ort.InferenceSession(str(onnx_p), providers=["CPUExecutionProvider"])
+            dummy = make_dummy_inputs(batch_size=20, hidden_dim=256)
+            in_names = ["self_vec", "terrain", "ally_tokens", "ally_mask", "enemy_tokens", "enemy_mask", "global_vec", "h_in"]
+            out_names = ["move_logits", "speed_logits", "target_logits", "fire_logits", "h_out"]
+            with torch.no_grad():
+                pt_outs = [t.numpy() for t in trainer.actor.eval()(*dummy)]
+            ort_outs = sess.run(out_names, {n: t.numpy() for n, t in zip(in_names, dummy)})
+            for hi in range(4):
+                assert np.array_equal(np.argmax(pt_outs[hi], axis=-1), np.argmax(ort_outs[hi], axis=-1)), (
+                    f"ONNX argmax mismatch on head {hi}"
+                )
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="TankVex M4 Smoke & Live-FFI Gate")
     p.add_argument("--require-live-ffi", action="store_true")
@@ -1491,6 +1758,7 @@ def main() -> None:
     test_post_screen_ranking_and_cli()
     test_v2_c2_arch_tbptt_valuenorm_and_mixed_league()
     test_v2_1_autopilot_and_relay()
+    test_step16_hflip_involution_geometry_and_20v20_procedural_onnx()
 
     has_lib = default_lib_path(REPO_ROOT).exists()
     live_ffi_ok = False
@@ -1506,7 +1774,7 @@ def main() -> None:
     print(
         "M4_SMOKE_PASS seq_parity=ok bc_warmstart=ok mirror_slots=ok "
         "v3_telemetry=ok v3_klbc=ok v3_critic=ok v3_gradacc=ok v3_scorecard=ok "
-        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_6_stuck_pen=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok v2_c2=ok autopilot_relay=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
+        f"v3_1_bc_mask=ok v3_1_gates=ok v3_2_ablation=ok v3_3_expert_cov=ok v3_4_align=ok v3_4_1_bc_lock=ok v3_6_stuck_pen=ok batch_a=ok patch_m1=ok pfsp=ok league_lite=ok v2_c2=ok autopilot_relay=ok step16=ok live_ffi={int(live_ffi_ok)} ffi_cdylib_present={has_lib}"
     )
 
 

@@ -47,6 +47,7 @@ MAP_NAMES = {
     0: "dust_valley_v1",
     1: "dust_valley_v1_var1",
     2: "dust_valley_v1_var2",
+    3: "procedural_1500m",
 }
 
 COMP_NAMES = {

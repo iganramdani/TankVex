@@ -1,23 +1,24 @@
 //! 5 Hz symmetric LOS geometry cache (with pair-safe cell-crossing invalidation) + asymmetric detection.
 
 use crate::fixed::isqrt_i64;
-use crate::map::MapGrid;
+use crate::map::{MapGrid, CELL_SIZE_MM};
+use crate::state::MAX_TANKS;
 
 pub const FIRING_REVEAL_RANGE_MM: i64 = 600_000;
 
 #[derive(Clone, Debug)]
 pub struct LosCache {
-    pub geom_clear: [[bool; 20]; 20],
-    pub valid: [[bool; 20]; 20],
-    pub last_cell: [(u16, u16); 20],
+    pub geom_clear: [[bool; MAX_TANKS]; MAX_TANKS],
+    pub valid: [[bool; MAX_TANKS]; MAX_TANKS],
+    pub last_cell: [(u16, u16); MAX_TANKS],
 }
 
 impl Default for LosCache {
     fn default() -> Self {
         Self {
-            geom_clear: [[false; 20]; 20],
-            valid: [[false; 20]; 20],
-            last_cell: [(u16::MAX, u16::MAX); 20],
+            geom_clear: [[false; MAX_TANKS]; MAX_TANKS],
+            valid: [[false; MAX_TANKS]; MAX_TANKS],
+            last_cell: [(u16::MAX, u16::MAX); MAX_TANKS],
         }
     }
 }
@@ -25,15 +26,25 @@ impl Default for LosCache {
 impl LosCache {
     /// Updates cached grid cells for all active tanks and invalidates every pair
     /// involving any tank that crossed a 5 m cell boundary.
-    pub fn sync_tank_cells(&mut self, active_tanks: usize, x_mm: &[i32; 20], y_mm: &[i32; 20]) {
-        for i in 0..active_tanks {
+    pub fn sync_tank_cells(
+        &mut self,
+        active_tanks: usize,
+        grid_w: usize,
+        grid_h: usize,
+        x_mm: &[i32],
+        y_mm: &[i32],
+    ) {
+        let max_gx = grid_w.saturating_sub(1) as i32;
+        let max_gy = grid_h.saturating_sub(1) as i32;
+        let n = active_tanks.min(MAX_TANKS).min(x_mm.len()).min(y_mm.len());
+        for i in 0..n {
             let cur = (
-                (x_mm[i] / 5_000).clamp(0, 199) as u16,
-                (y_mm[i] / 5_000).clamp(0, 199) as u16,
+                (x_mm[i] / CELL_SIZE_MM).clamp(0, max_gx) as u16,
+                (y_mm[i] / CELL_SIZE_MM).clamp(0, max_gy) as u16,
             );
             if cur != self.last_cell[i] {
                 self.last_cell[i] = cur;
-                for j in 0..20 {
+                for j in 0..MAX_TANKS {
                     self.valid[i][j] = false;
                     self.valid[j][i] = false;
                 }

@@ -29,21 +29,22 @@ struct OwnedBuffers {
 
 impl OwnedBuffers {
     fn new() -> Self {
+        let max_tanks = 40usize;
         Self {
-            obs_self: vec![0.0; 20 * 24],
-            obs_terrain: vec![0.0; 20 * 16],
-            obs_ally: vec![0.0; 20 * 9 * 15],
-            obs_ally_mask: vec![0; 20 * 9],
-            obs_enemy: vec![0.0; 20 * 10 * 17],
-            obs_enemy_mask: vec![0; 20 * 10],
-            obs_global: vec![0.0; 20 * 7],
-            critic_tokens: vec![0.0; 20 * TANK_CRITIC_TOKEN_DIM],
-            critic_mask: vec![0; 20],
-            action_masks: vec![0; 20 * TANK_ACTION_MASK_DIM],
-            fire_mask_reasons: vec![0; 20],
-            r_win: vec![0.0; 20],
-            r_hp: vec![0.0; 20],
-            r_ff: vec![0.0; 20],
+            obs_self: vec![0.0; max_tanks * 24],
+            obs_terrain: vec![0.0; max_tanks * 16],
+            obs_ally: vec![0.0; max_tanks * 9 * 15],
+            obs_ally_mask: vec![0; max_tanks * 9],
+            obs_enemy: vec![0.0; max_tanks * 10 * 17],
+            obs_enemy_mask: vec![0; max_tanks * 10],
+            obs_global: vec![0.0; max_tanks * 7],
+            critic_tokens: vec![0.0; max_tanks * TANK_CRITIC_TOKEN_DIM],
+            critic_mask: vec![0; max_tanks],
+            action_masks: vec![0; max_tanks * TANK_ACTION_MASK_DIM],
+            fire_mask_reasons: vec![0; max_tanks],
+            r_win: vec![0.0; max_tanks],
+            r_hp: vec![0.0; max_tanks],
+            r_ff: vec![0.0; max_tanks],
         }
     }
 
@@ -109,7 +110,7 @@ fn ffi_layout_and_error_codes() {
         assert_eq!(tank_ffi_get_layout(&mut layout), TANK_OK);
         assert_eq!(layout.abi_version, TANK_FFI_ABI_VERSION);
         assert_eq!(layout.obs_schema_version, TANK_OBS_SCHEMA_VERSION);
-        assert_eq!(layout.max_tanks, 20);
+        assert_eq!(layout.max_tanks, 40);
         assert_eq!(layout.action_mask_dim, 26);
 
         let mut handle: *mut TankEnvHandle = ptr::null_mut();
@@ -136,7 +137,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         let mut bufs = OwnedBuffers::new();
         let mut info = TankStepInfo::default();
 
-        // 1. Dummy action 14,400-tick exact hash parity (0x7426ba8002665cdc)
+        // 1. Dummy action 14,400-tick exact hash parity with m1_bench
         let mut obs = bufs.obs_mut();
         assert_eq!(
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs, &mut info),
@@ -152,7 +153,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
             );
         }
 
-        let mut dummy_actions = [0u8; 20 * TANK_ACTION_DIM];
+        let mut dummy_actions = [0u8; 40 * TANK_ACTION_DIM];
         for chunk in dummy_actions.as_chunks_mut::<4>().0 {
             chunk[0] = 0;
             chunk[1] = 2;
@@ -177,7 +178,7 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         }
         let mut hash = 0u64;
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0x7c6a_abd7_ab28_70f1);
+        assert_eq!(hash, 0x7501_5edc_e097_c082);
 
         // Batch B: FFI atomic pre-validation negative-path test (bad out_obs must NOT mutate state)
         let mut bad_obs = bufs.obs_mut();
@@ -217,13 +218,13 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
         assert_eq!(tank_env_state_hash(handle, &mut hash_after_short), TANK_OK);
         assert_eq!(hash_after_short, hash);
 
-        // 2. RuleBot 4-personality 5 Hz exact hash parity (0x9730468946bef43d)
+        // 2. RuleBot 4-personality 5 Hz exact hash parity with m1_bench
         let mut obs2 = bufs.obs_mut();
         assert_eq!(
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs2, &mut info),
             TANK_OK
         );
-        let mut rb_actions = [0u8; 20 * TANK_ACTION_DIM];
+        let mut rb_actions = [0u8; 40 * TANK_ACTION_DIM];
         for _ in 0..2_400 {
             assert_eq!(
                 tank_env_rule_bot_actions(handle, 0, rb_actions.as_mut_ptr(), rb_actions.len()),
@@ -245,7 +246,71 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
             );
         }
         assert_eq!(tank_env_state_hash(handle, &mut hash), TANK_OK);
-        assert_eq!(hash, 0xd981_d9dc_b724_114e);
+        assert_eq!(hash, 0x2d42_3c4a_5ac6_289e);
+
+        // 3. Procedural map (map_id=3) + 20v20 (40 active tanks) determinism smoke
+        let mut obs3 = bufs.obs_mut();
+        assert_eq!(
+            tank_env_reset(handle, 777, 3, 0, 20, 2.0, 1.0, &mut obs3, &mut info),
+            TANK_OK
+        );
+        assert_eq!(info.active_tanks, 40);
+        assert_eq!(info.team0_alive, 20);
+        assert_eq!(info.team1_alive, 20);
+        for _ in 0..20 {
+            assert_eq!(
+                tank_env_rule_bot_actions(handle, 0, rb_actions.as_mut_ptr(), rb_actions.len()),
+                TANK_OK
+            );
+            let mut obs_w = bufs.obs_mut();
+            let mut rew_w = bufs.rewards_mut();
+            assert_eq!(
+                tank_env_step(
+                    handle,
+                    rb_actions.as_ptr(),
+                    rb_actions.len(),
+                    6,
+                    &mut obs_w,
+                    &mut rew_w,
+                    &mut info
+                ),
+                TANK_OK
+            );
+        }
+        let mut proc_h1 = 0u64;
+        assert_eq!(tank_env_state_hash(handle, &mut proc_h1), TANK_OK);
+
+        let mut obs4 = bufs.obs_mut();
+        assert_eq!(
+            tank_env_reset(handle, 777, 3, 0, 20, 2.0, 1.0, &mut obs4, &mut info),
+            TANK_OK
+        );
+        for _ in 0..20 {
+            assert_eq!(
+                tank_env_rule_bot_actions(handle, 0, rb_actions.as_mut_ptr(), rb_actions.len()),
+                TANK_OK
+            );
+            let mut obs_w = bufs.obs_mut();
+            let mut rew_w = bufs.rewards_mut();
+            assert_eq!(
+                tank_env_step(
+                    handle,
+                    rb_actions.as_ptr(),
+                    rb_actions.len(),
+                    6,
+                    &mut obs_w,
+                    &mut rew_w,
+                    &mut info
+                ),
+                TANK_OK
+            );
+        }
+        let mut proc_h2 = 0u64;
+        assert_eq!(tank_env_state_hash(handle, &mut proc_h2), TANK_OK);
+        assert_eq!(
+            proc_h1, proc_h2,
+            "Procedural map_id=3 must be deterministic"
+        );
 
         assert_eq!(tank_env_destroy(handle), TANK_OK);
     }
@@ -255,69 +320,16 @@ fn ffi_exact_parity_with_m1_bench_and_zero_fog_leak() {
 fn ffi_event_counts_accumulate_and_reset() {
     use tank_ffi::{
         tank_env_create, tank_env_destroy, tank_env_get_event_counts, tank_env_reset,
-        tank_env_rule_bot_actions, tank_env_step, TankEnvHandle, TankObsBuffers, TankRewardBuffers,
-        TankStepInfo, TANK_ACTION_DIM, TANK_ACTION_MASK_DIM, TANK_CRITIC_TOKEN_DIM,
+        tank_env_rule_bot_actions, tank_env_step, TankEnvHandle, TankStepInfo, TANK_ACTION_DIM,
         TANK_ERR_BUFFER_TOO_SMALL, TANK_EVENT_KIND_COUNT, TANK_OK,
     };
     let mut handle: *mut TankEnvHandle = std::ptr::null_mut();
     unsafe {
         assert_eq!(tank_env_create(0, &mut handle), TANK_OK);
-        let mut obs_self = vec![0.0f32; 20 * 24];
-        let mut obs_terrain = vec![0.0f32; 20 * 16];
-        let mut obs_ally = vec![0.0f32; 20 * 9 * 15];
-        let mut obs_ally_mask = vec![0u8; 20 * 9];
-        let mut obs_enemy = vec![0.0f32; 20 * 10 * 17];
-        let mut obs_enemy_mask = vec![0u8; 20 * 10];
-        let mut obs_global = vec![0.0f32; 20 * 7];
-        let mut critic_tokens = vec![0.0f32; 20 * TANK_CRITIC_TOKEN_DIM];
-        let mut critic_mask = vec![0u8; 20];
-        let mut action_masks = vec![0u8; 20 * TANK_ACTION_MASK_DIM];
-        let mut fire_mask_reasons = vec![0u8; 20];
-        let mut obs = TankObsBuffers {
-            obs_self: obs_self.as_mut_ptr(),
-            obs_self_len: obs_self.len(),
-            obs_terrain: obs_terrain.as_mut_ptr(),
-            obs_terrain_len: obs_terrain.len(),
-            obs_ally: obs_ally.as_mut_ptr(),
-            obs_ally_len: obs_ally.len(),
-            obs_ally_mask: obs_ally_mask.as_mut_ptr(),
-            obs_ally_mask_len: obs_ally_mask.len(),
-            obs_enemy: obs_enemy.as_mut_ptr(),
-            obs_enemy_len: obs_enemy.len(),
-            obs_enemy_mask: obs_enemy_mask.as_mut_ptr(),
-            obs_enemy_mask_len: obs_enemy_mask.len(),
-            obs_global: obs_global.as_mut_ptr(),
-            obs_global_len: obs_global.len(),
-            critic_tokens: critic_tokens.as_mut_ptr(),
-            critic_tokens_len: critic_tokens.len(),
-            critic_mask: critic_mask.as_mut_ptr(),
-            critic_mask_len: critic_mask.len(),
-            action_masks: action_masks.as_mut_ptr(),
-            action_masks_len: action_masks.len(),
-            fire_mask_reasons: fire_mask_reasons.as_mut_ptr(),
-            fire_mask_reasons_len: fire_mask_reasons.len(),
-        };
-        let mut r_win = vec![0.0f32; 20];
-        let mut r_hp = vec![0.0f32; 20];
-        let mut r_ff = vec![0.0f32; 20];
-        let mut rew = TankRewardBuffers {
-            r_win: r_win.as_mut_ptr(),
-            r_win_len: r_win.len(),
-            r_hp: r_hp.as_mut_ptr(),
-            r_hp_len: r_hp.len(),
-            r_ff: r_ff.as_mut_ptr(),
-            r_ff_len: r_ff.len(),
-        };
-        let mut info = TankStepInfo {
-            tick: 0,
-            active_tanks: 0,
-            done: 0,
-            winner: 0,
-            team0_alive: 0,
-            team1_alive: 0,
-            _pad: 0,
-            state_hash: 0,
-        };
+        let mut bufs = OwnedBuffers::new();
+        let mut obs = bufs.obs_mut();
+        let mut rew = bufs.rewards_mut();
+        let mut info = TankStepInfo::default();
         assert_eq!(
             tank_env_reset(handle, 42, 0, 0, 10, 2.0, 1.0, &mut obs, &mut info),
             TANK_OK
@@ -328,8 +340,8 @@ fn ffi_event_counts_accumulate_and_reset() {
             TANK_ERR_BUFFER_TOO_SMALL
         );
         let mut counts = [0u32; TANK_EVENT_KIND_COUNT];
-        let mut actions = vec![0u8; 20 * TANK_ACTION_DIM];
-        for _ in 0..400 {
+        let mut actions = vec![0u8; 40 * TANK_ACTION_DIM];
+        for _ in 0..800 {
             assert_eq!(
                 tank_env_rule_bot_actions(handle, 1, actions.as_mut_ptr(), actions.len()),
                 TANK_OK

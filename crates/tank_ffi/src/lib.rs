@@ -9,7 +9,7 @@ use tank_core::class_table::{spec_for, TankClass};
 use tank_core::event::EventKind;
 use tank_core::execution::check_fire_legality;
 use tank_core::fixed::{angle_diff_brads, atan2_brads, lut_cos_q15, lut_sin_q15};
-use tank_core::map::{MapGrid, MAP_HEIGHT_MM, MAP_WIDTH_MM};
+use tank_core::map::{MapGrid, DEFAULT_MAP_HEIGHT_MM, DEFAULT_MAP_WIDTH_MM};
 use tank_core::observation::{
     build_observation, TankObservation, ALLY_TOKEN_DIM, ENEMY_TOKEN_DIM, GLOBAL_DIM,
     MAX_ALLY_SLOTS, MAX_ENEMY_SLOTS, SELF_DIM, TERRAIN_DIM,
@@ -108,7 +108,7 @@ pub struct TankRewardBuffers {
 }
 
 pub struct TankEnvHandle {
-    maps: [MapGrid; 3],
+    maps: [MapGrid; 4],
     active_map_idx: usize,
     state: WorldState,
     phase_id: f32,
@@ -329,8 +329,8 @@ unsafe fn export_obs_and_masks(env: &mut TankEnvHandle, out: &mut TankObsBuffers
         let disabled = env.state.disabled[i];
         s_critic_mask[i] = if alive { 1 } else { 0 };
         let ct = &mut s_critic[i * TANK_CRITIC_TOKEN_DIM..(i + 1) * TANK_CRITIC_TOKEN_DIM];
-        ct[0] = env.state.x_mm[i] as f32 / MAP_WIDTH_MM as f32;
-        ct[1] = env.state.y_mm[i] as f32 / MAP_HEIGHT_MM as f32;
+        ct[0] = env.state.x_mm[i] as f32 / map.width_mm.max(1) as f32;
+        ct[1] = env.state.y_mm[i] as f32 / map.height_mm.max(1) as f32;
         ct[2] = lut_cos_q15(env.state.hull_brads[i]) as f32 / 32_768.0;
         ct[3] = lut_sin_q15(env.state.hull_brads[i]) as f32 / 32_768.0;
         ct[4] = lut_cos_q15(env.state.turret_brads[i]) as f32 / 32_768.0;
@@ -464,7 +464,7 @@ pub unsafe extern "C" fn tank_env_create(map_id: u32, out_handle: *mut *mut Tank
         if out_handle.is_null() {
             return TANK_ERR_NULL_PTR;
         }
-        if map_id > 2 {
+        if map_id > 3 {
             return TANK_ERR_INVALID_ARG;
         }
         let m0 = match MapGrid::from_json_str(MAP_V1_RAW) {
@@ -479,8 +479,9 @@ pub unsafe extern "C" fn tank_env_create(map_id: u32, out_handle: *mut *mut Tank
             Ok(m) => m,
             Err(_) => return TANK_ERR_MAP_LOAD,
         };
+        let m3 = MapGrid::generate_procedural(0, DEFAULT_MAP_WIDTH_MM, DEFAULT_MAP_HEIGHT_MM);
         let handle = Box::new(TankEnvHandle {
-            maps: [m0, m1, m2],
+            maps: [m0, m1, m2, m3],
             active_map_idx: map_id as usize,
             state: WorldState::new(0),
             phase_id: 2.0,
@@ -535,7 +536,7 @@ pub unsafe extern "C" fn tank_env_reset(
         if handle.is_null() || out_obs.is_null() || out_info.is_null() {
             return TANK_ERR_NULL_PTR;
         }
-        if map_id > 2 || n_per_team == 0 || (n_per_team as usize) > (MAX_TANKS / 2) {
+        if map_id > 3 || n_per_team == 0 || (n_per_team as usize) > (MAX_TANKS / 2) {
             return TANK_ERR_INVALID_ARG;
         }
         let pre_rc = validate_obs_buffers(&*out_obs);
@@ -544,6 +545,10 @@ pub unsafe extern "C" fn tank_env_reset(
         }
         let env = &mut *handle;
         env.active_map_idx = map_id as usize;
+        if map_id == 3 {
+            env.maps[3] =
+                MapGrid::generate_procedural(seed, DEFAULT_MAP_WIDTH_MM, DEFAULT_MAP_HEIGHT_MM);
+        }
         env.phase_id = phase_id;
         env.ff_weight = ff_weight.clamp(0.0, 1.0);
         env.team_ff_acc = [0.0, 0.0];

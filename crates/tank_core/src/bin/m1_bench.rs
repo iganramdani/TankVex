@@ -8,7 +8,7 @@ use tank_core::map::MapGrid;
 use tank_core::observation::{build_observation, TankObservation};
 use tank_core::physics::step_world;
 use tank_core::rule_bot::{decide_action, RuleBotPersonality};
-use tank_core::state::WorldState;
+use tank_core::state::{WorldState, MAX_TANKS};
 
 fn detect_cpu_model() -> String {
     if let Ok(text) = fs::read_to_string("/proc/cpuinfo") {
@@ -71,7 +71,7 @@ fn main() {
         speed_level: 2,
         target_slot: 0,
         fire_cmd: 1,
-    }; 20];
+    }; MAX_TANKS];
     let ticks = 14_400u32;
     let t0 = Instant::now();
     for _ in 0..ticks {
@@ -96,8 +96,9 @@ fn main() {
 
     // 2. Full M2 throughput benchmark (4-personality rule_bot + Zero-GC obs_build at 5 Hz)
     let mut s2 = spawn_10v10(42, &map);
-    let mut actions = [TankAction::default(); 20];
-    let mut obs_buf: [TankObservation; 20] = std::array::from_fn(|_| TankObservation::default());
+    let mut actions = [TankAction::default(); MAX_TANKS];
+    let mut obs_buf: [TankObservation; MAX_TANKS] =
+        std::array::from_fn(|_| TankObservation::default());
     let mut obs_ns_total = 0u128;
     let mut decision_steps = 0u64;
 

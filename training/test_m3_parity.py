@@ -29,8 +29,8 @@ from training.env_ffi import (  # noqa: E402
     TankVexVecEnv,
 )
 
-EXPECTED_DUMMY_HASH = 0x7C6AABD7AB2870F1
-EXPECTED_RULEBOT_HASH = 0xD981D9DCB724114E
+EXPECTED_DUMMY_HASH = 0x75015EDCE097C082
+EXPECTED_RULEBOT_HASH = 0x2D423C4A5AC6289E
 
 
 def test_parity_and_throughput() -> None:
@@ -38,8 +38,9 @@ def test_parity_and_throughput() -> None:
     try:
         assert env.layout.abi_version == EXPECTED_ABI_VERSION
         assert env.layout.obs_schema_version == EXPECTED_OBS_SCHEMA_VERSION
-        assert env.layout.max_tanks == 20
+        assert env.layout.max_tanks == 40
         assert env.layout.action_mask_dim == 26
+        max_tanks = int(env.layout.max_tanks)
 
         # 1. Zero fog-of-war leak at tick 0 on dust_valley_v1
         obs, info = env.reset(seed=42, map_id=0, comp_mode=0, n_per_team=10, opponent="dummy")
@@ -51,7 +52,7 @@ def test_parity_and_throughput() -> None:
         assert info["metadata"].composition == "balanced_lmh"
 
         # 2. Exact 14,400-tick dummy_action parity hash
-        dummy_actions = np.tile(np.array([0, 2, 0, 1], dtype=np.uint8), (20, 1))
+        dummy_actions = np.tile(np.array([0, 2, 0, 1], dtype=np.uint8), (max_tanks, 1))
         t0 = time.perf_counter()
         for _ in range(2400):
             _, _, _, info = env.step(dummy_actions, ticks_per_step=6)
@@ -80,7 +81,7 @@ def test_parity_and_throughput() -> None:
         # 3b. Asymmetric combat shaping reward check (symmetric mirror has lost0 == lost1 -> r_hp == 0)
         env.reset(seed=42, map_id=0, comp_mode=0, n_per_team=10, opponent="rule_bot_4p")
         asym_hp_abs = 0.0
-        for _ in range(400):
+        for _ in range(800):
             act_b = env.rule_bot_actions(personality_mode=1)
             act_f = env.rule_bot_actions(personality_mode=2)
             act = act_b.copy()
@@ -91,22 +92,25 @@ def test_parity_and_throughput() -> None:
                 break
         assert asym_hp_abs > 0.0, "Expected non-zero HP/crew shaping reward during asymmetric combat"
 
-        # 4. Vectorized env smoke test (4 parallel envs across 3 maps, variable team sizes)
-        vec = TankVexVecEnv(num_envs=4, map_ids=[0, 1, 2, 0])
+        # 4. Vectorized env smoke test (4 parallel envs across 3 static + 1 procedural map, 20v20)
+        vec = TankVexVecEnv(num_envs=4, map_ids=[0, 1, 2, 3])
         try:
-            v_obs, v_infos = vec.reset(seeds=[101, 102, 103, 104], comp_mode=3, n_per_team=5)
-            assert v_obs["self_vec"].shape == (4, 20, 24)
-            assert v_obs["critic_tokens"].shape == (4, 20, 20)
-            assert v_obs["action_masks"].shape == (4, 20, 26)
-            assert int(v_obs["critic_mask"][0].sum()) == 10  # 5v5 active
-            v_act = np.zeros((4, 20, 4), dtype=np.uint8)
+            v_obs, v_infos = vec.reset(
+                seeds=[101, 102, 103, 104], map_ids=[0, 1, 2, 3], comp_mode=3, n_per_team=20
+            )
+            assert v_obs["self_vec"].shape == (4, max_tanks, 24)
+            assert v_obs["critic_tokens"].shape == (4, max_tanks, 20)
+            assert v_obs["action_masks"].shape == (4, max_tanks, 26)
+            assert int(v_obs["critic_mask"][0].sum()) == 40  # 20v20 active
+            assert v_infos[3]["metadata"].map_id == "procedural_1500m"
+            v_act = np.zeros((4, max_tanks, 4), dtype=np.uint8)
             v_act[:, :, 0] = 0
             v_act[:, :, 1] = 2
             v_act[:, :, 2] = 10
             v_obs2, v_rew, v_done, v_infos2 = vec.step(v_act, ticks_per_step=6)
-            assert v_rew["r_win"].shape == (4, 20)
-            assert v_rew["r_hp"].shape == (4, 20)
-            assert v_rew["r_ff"].shape == (4, 20)
+            assert v_rew["r_win"].shape == (4, max_tanks)
+            assert v_rew["r_hp"].shape == (4, max_tanks)
+            assert v_rew["r_ff"].shape == (4, max_tanks)
             assert v_done.shape == (4,)
             assert all(inf["tick"] == 6 for inf in v_infos2)
         finally:

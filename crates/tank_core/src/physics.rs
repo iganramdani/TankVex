@@ -7,7 +7,8 @@ use crate::event::{EventKind, SimEvent};
 use crate::execution::{check_fire_legality, slew_toward};
 use crate::fixed::{angle_diff_brads, atan2_brads, lut_cos_q15, lut_sin_q15, TICK_RATE_HZ};
 use crate::los::{distance_mm, FIRING_REVEAL_RANGE_MM};
-use crate::map::{MapGrid, CELL_SIZE_MM, GRID_H, GRID_W, MAP_HEIGHT_MM, MAP_WIDTH_MM};
+use crate::map::{MapGrid, CELL_SIZE_MM};
+use crate::observation::select_top_k_enemies;
 use crate::projectile::{swept_segment_vs_obb, Projectile};
 use crate::state::{
     WorldState, BIT_BOW, BIT_CMDR, BIT_DRIVER, BIT_GUNNER, BIT_LOADER, MAX_PROJECTILES, MAX_TANKS,
@@ -178,7 +179,15 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
                 1 => 65,
                 _ => 100,
             };
-            let target_speed = (spec.max_speed_mm_s * speed_pct) / 100;
+            let near_edge = state.x_mm[i] < 30_000
+                || state.x_mm[i] > map.width_mm - 30_000
+                || state.y_mm[i] < 30_000
+                || state.y_mm[i] > map.height_mm - 30_000;
+            let target_speed = if near_edge {
+                (spec.max_speed_mm_s * speed_pct * 55) / 10_000
+            } else {
+                (spec.max_speed_mm_s * speed_pct) / 100
+            };
 
             if !tactical_reverse {
                 let h_num = spec.hull_turn_brads_s + state.hull_turn_rem[i] as i32;
@@ -217,8 +226,8 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
             let r_fp = spec.separation_radius_mm;
             let cur_x = state.x_mm[i];
             let cur_y = state.y_mm[i];
-            let cand_x = (cur_x + dx).clamp(5_000, MAP_WIDTH_MM - 5_000);
-            let cand_y = (cur_y + dy).clamp(5_000, MAP_HEIGHT_MM - 5_000);
+            let cand_x = (cur_x + dx).clamp(5_000, map.width_mm - 5_000);
+            let cand_y = (cur_y + dy).clamp(5_000, map.height_mm - 5_000);
 
             let can_full = !footprint_blocked(map, cand_x, cand_y, r_fp)
                 && !overlaps_other_tank(state, i, cand_x, cand_y);
@@ -261,7 +270,7 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         let mut desired_aim = state.turret_brads[i];
         let mut has_valid_target = false;
         if act.target_slot < 10 {
-            let tid_opt = find_enemy_by_slot(state, state.team[i], act.target_slot);
+            let tid_opt = find_enemy_by_slot(state, i, act.target_slot);
             if let Some(tid) = tid_opt.filter(|&t| {
                 state.enemy_known[my_team][t]
                     && state.enemy_last_alive[my_team][t]
@@ -315,9 +324,9 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
         let (x0, y0, x1, y1) = state.projectiles[pi].advance_tick();
         if state.projectiles[pi].ticks_alive > 60
             || x1 < 0
-            || x1 > MAP_WIDTH_MM as i64
+            || x1 > map.width_mm as i64
             || y1 < 0
-            || y1 > MAP_HEIGHT_MM as i64
+            || y1 > map.height_mm as i64
         {
             state.projectiles[pi].active = false;
             continue;
@@ -538,6 +547,8 @@ pub fn step_world(state: &mut WorldState, map: &MapGrid, actions: &[TankAction])
 
 fn footprint_blocked(map: &MapGrid, cx: i32, cy: i32, radius_mm: i32) -> bool {
     let r = radius_mm.max(0);
+    let max_gx = (map.grid_w - 1) as i32;
+    let max_gy = (map.grid_h - 1) as i32;
     let pts = [
         (cx, cy),
         (cx - r, cy - r),
@@ -546,8 +557,8 @@ fn footprint_blocked(map: &MapGrid, cx: i32, cy: i32, radius_mm: i32) -> bool {
         (cx + r, cy + r),
     ];
     for (px, py) in pts {
-        let gx = (px / CELL_SIZE_MM).clamp(0, (GRID_W - 1) as i32) as usize;
-        let gy = (py / CELL_SIZE_MM).clamp(0, (GRID_H - 1) as i32) as usize;
+        let gx = (px / CELL_SIZE_MM).clamp(0, max_gx) as usize;
+        let gy = (py / CELL_SIZE_MM).clamp(0, max_gy) as usize;
         if map.is_blocked_cell(gx, gy) {
             return true;
         }
@@ -557,7 +568,9 @@ fn footprint_blocked(map: &MapGrid, cx: i32, cy: i32, radius_mm: i32) -> bool {
 
 fn update_detection(state: &mut WorldState, map: &MapGrid) {
     let n = state.active_tanks;
-    state.los.sync_tank_cells(n, &state.x_mm, &state.y_mm);
+    state
+        .los
+        .sync_tank_cells(n, map.grid_w, map.grid_h, &state.x_mm, &state.y_mm);
     let force_geom = state.tick.is_multiple_of(6);
 
     for team in 0..2usize {
@@ -655,17 +668,14 @@ fn overlaps_other_tank(state: &WorldState, idx: usize, cand_x: i32, cand_y: i32)
     false
 }
 
-fn find_enemy_by_slot(state: &WorldState, my_team: u8, slot: u8) -> Option<usize> {
-    let mut seen = 0u8;
-    for (i, &team) in state.team.iter().enumerate().take(state.active_tanks) {
-        if team != my_team {
-            if seen == slot {
-                return Some(i);
-            }
-            seen += 1;
-        }
+pub fn find_enemy_by_slot(state: &WorldState, tank_id: usize, slot: u8) -> Option<usize> {
+    let (ids, count) = select_top_k_enemies(state, tank_id);
+    let idx = slot as usize;
+    if idx < count {
+        Some(ids[idx])
+    } else {
+        None
     }
-    None
 }
 
 fn apply_firing_reveal(state: &mut WorldState, map: &MapGrid, shooter: usize) {

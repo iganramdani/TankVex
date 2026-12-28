@@ -361,7 +361,7 @@ class TankActorNet(nn.Module):
 
 
 class TankCentralCriticNet(nn.Module):
-    """Training-only Set-Based Centralized Critic supporting dynamic 1..20 tanks."""
+    """Training-only Set-Based Centralized Critic supporting dynamic 1..40 tanks."""
 
     def __init__(
         self,
@@ -417,7 +417,7 @@ class TankCentralCriticNet(nn.Module):
         critic_mask: torch.Tensor,
         global_vec: torch.Tensor,
     ) -> torch.Tensor:
-        """Returns scalar value estimate [B_env, 1] over variable 1..20 active tanks."""
+        """Returns scalar value estimate [B_env, 1] over variable 1..40 active tanks."""
         ent = self.entity_enc(critic_tokens)
         active_count = critic_mask.to(dtype=ent.dtype).sum(dim=1, keepdim=True) / 20.0
         g_ctx = torch.cat([global_vec, active_count], dim=-1)

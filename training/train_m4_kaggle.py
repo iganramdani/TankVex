@@ -53,6 +53,8 @@ from training.mappo import (  # noqa: E402
     MAPPOConfig,
     MAPPOTrainer,
     RolloutBuffer,
+    apply_horizontal_flip_actions,
+    apply_horizontal_flip_obs_and_actions,
     bc_train_on_buffer,
     sample_masked_actions,
 )
@@ -291,7 +293,8 @@ def collect_bc_demos(
         obs_buf["global_vec"][t] = g_v
         obs_buf["action_masks"][t] = am
 
-        full_actions = np.zeros((e_n, 20, 4), dtype=np.uint8)
+        max_tanks_bc = int(obs["self_vec"].shape[1])
+        full_actions = np.zeros((e_n, max_tanks_bc, 4), dtype=np.uint8)
         for ei, env in enumerate(vec.envs):
             rb_opp = env.rule_bot_actions(personality_mode=opp_p[ei]).copy()
             rb_demo = env.rule_bot_actions(personality_mode=demo_p[ei]).copy()
@@ -406,11 +409,19 @@ def reset_mappo_rollout_envs(
     env_personalities: List[int],
     phase_id: float = 2.0,
     ff_weight: float = 1.0,
+    procedural_map_prob: float = 0.0,
+    rng: Optional[np.random.Generator] = None,
 ) -> Dict[str, np.ndarray]:
-    """Reset MAPPO rollout envs with tick-0 3x3 (map_id, comp_mode) coverage aligned to BC & gauntlet."""
+    """Reset MAPPO rollout envs with tick-0 3x3 (map_id, comp_mode) coverage or procedural mix."""
     init_obs_list: List[Dict[str, np.ndarray]] = []
     for ei, env in enumerate(vec.envs):
-        init_map_id = ei % 3
+        if procedural_map_prob > 0.0 and (
+            (rng is not None and float(rng.random()) < procedural_map_prob)
+            or (rng is None and ((ei + 1) / max(1, len(vec.envs))) <= procedural_map_prob)
+        ):
+            init_map_id = 3
+        else:
+            init_map_id = ei % 3
         init_comp_mode = HET_2V2_COMPS[(ei // 3) % len(HET_2V2_COMPS)][0]
         ob_i, _ = env.reset(
             seed=seeds[ei],
@@ -735,11 +746,13 @@ def run_and_register_gauntlet(
         last_stats=last_stats,
     )
     trajectory_rows.append(traj_line)
+    wall_lt50m_pct = float(audit.get("wall_lt50m_pct", 0.0))
     print(
         f"M4_GAUNTLET ckpt={ckpt_id} agg_wr={metrics['aggregate_win_rate']:.3f} "
         f"worst_p={gate['worst_personality']}({gate['worst_personality_win_rate']:.3f}) "
         f"fire={audit['fire_utilization_rate']:.4f} draw={metrics['draw_rate']:.3f} "
-        f"stk={stuck_rate:.4f} astk={active_stuck_rate:.4f} eval_det={int(eval_det)} eval_ph={eval_ph:.1f} eval_ff={eval_ff:.1f} "
+        f"stk={stuck_rate:.4f} astk={active_stuck_rate:.4f} wall50={wall_lt50m_pct:.1f}% "
+        f"eval_det={int(eval_det)} eval_ph={eval_ph:.1f} eval_ff={eval_ff:.1f} "
         f"promoted={gate['promoted']} gauntlet_s={gauntlet_s:.2f} "
         f"manifest={manifest_path}",
         flush=True,
@@ -917,7 +930,10 @@ def train_m4(args: argparse.Namespace) -> None:
     print(f"M4_RUN_MANIFEST path={manifest_run_path} sim_commit={sim_commit} fail_fast={int(args.fail_fast_gates)}", flush=True)
 
     vec = TankVexVecEnv(num_envs=cfg.num_envs)
-    buf = RolloutBuffer(cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim)
+    max_tanks = int(vec.envs[0].layout.max_tanks)
+    buf = RolloutBuffer(
+        cfg.rollout_steps, cfg.num_envs, cfg.n_per_team, cfg.hidden_dim, max_tanks=max_tanks
+    )
     env_teams, my_slots, my_rep_slot = build_team_slots(
         cfg.num_envs, cfg.n_per_team, mirror_teams=cfg.mirror_teams
     )
@@ -1058,6 +1074,11 @@ def train_m4(args: argparse.Namespace) -> None:
             else None
         )
         seeds = [int(args.seed * 1000 + i) for i in range(cfg.num_envs)]
+        hflip_prob = float(getattr(args, "hflip_prob", 0.0))
+        procedural_map_prob = float(getattr(args, "procedural_map_prob", 0.0))
+        env_hflip = np.array(
+            [bool(rng.random() < hflip_prob) for _ in range(cfg.num_envs)], dtype=bool
+        )
         obs = reset_mappo_rollout_envs(
             vec=vec,
             cfg=cfg,
@@ -1065,6 +1086,8 @@ def train_m4(args: argparse.Namespace) -> None:
             env_personalities=env_personalities,
             phase_id=2.0,
             ff_weight=cfg.ff_weight,
+            procedural_map_prob=procedural_map_prob,
+            rng=rng,
         )
         h_state = torch.zeros(
             (cfg.num_envs, cfg.n_per_team, cfg.hidden_dim), dtype=torch.float32, device=device
@@ -1143,6 +1166,25 @@ def train_m4(args: argparse.Namespace) -> None:
                 c_msk = obs["critic_mask"].astype(np.float32)
                 c_tok = canonicalize_critic_tokens(obs["critic_tokens"], c_msk, env_teams)
                 c_glb = obs["global_vec"][env_idx_1d, my_rep_slot]
+
+                if np.any(env_hflip):
+                    for ei in np.nonzero(env_hflip)[0]:
+                        fl = apply_horizontal_flip_obs_and_actions(
+                            self_vec=s_vec[ei],
+                            terrain=ter[ei],
+                            ally_tokens=a_tok[ei],
+                            enemy_tokens=e_tok[ei],
+                            action_masks=act_msk[ei],
+                            critic_tokens=c_tok[ei],
+                            critic_mask=c_msk[ei],
+                        )
+                        s_vec[ei] = fl["self_vec"]
+                        ter[ei] = fl["terrain"]
+                        a_tok[ei] = fl["ally_tokens"]
+                        e_tok[ei] = fl["enemy_tokens"]
+                        act_msk[ei] = fl["action_masks"]
+                        assert fl["critic_tokens"] is not None
+                        c_tok[ei] = fl["critic_tokens"]
 
                 h_in_np = h_state.detach().cpu().numpy()
 
@@ -1257,7 +1299,12 @@ def train_m4(args: argparse.Namespace) -> None:
                 h_state = h_next.reshape(cfg.num_envs, cfg.n_per_team, cfg.hidden_dim).clone()
 
                 # Assemble full actions (RuleBot for rulebot envs, pre-batched neural acts for self/frozen)
-                full_actions = np.zeros((cfg.num_envs, 20, 4), dtype=np.uint8)
+                env_act_np = act_np.astype(np.uint8)
+                if np.any(env_hflip):
+                    for ei in np.nonzero(env_hflip)[0]:
+                        env_act_np[ei] = apply_horizontal_flip_actions(env_act_np[ei])
+
+                full_actions = np.zeros((cfg.num_envs, max_tanks, 4), dtype=np.uint8)
                 if league is not None:
                     self_pos = {ei: idx for idx, ei in enumerate(self_opp_envs)}
                     for ei, env in enumerate(vec.envs):
@@ -1271,12 +1318,12 @@ def train_m4(args: argparse.Namespace) -> None:
                             full_actions[ei, opp_slots[ei]] = self_opp_act_np[self_pos[ei]]
                         else:
                             full_actions[ei, opp_slots[ei]] = frozen_opp_acts[ei]
-                        full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
+                        full_actions[ei, my_slots[ei]] = env_act_np[ei]
                 else:
                     for ei, env in enumerate(vec.envs):
                         rb = env.rule_bot_actions(personality_mode=env_personalities[ei])
                         full_actions[ei] = rb
-                        full_actions[ei, my_slots[ei]] = act_np[ei].astype(np.uint8)
+                        full_actions[ei, my_slots[ei]] = env_act_np[ei]
 
                 next_obs, rew, dones, infos = vec.step(full_actions, ticks_per_step=6)
 
@@ -1328,7 +1375,7 @@ def train_m4(args: argparse.Namespace) -> None:
                 if args.stuck_penalty_weight > 0.0:
                     buf.rewards[buf.ptr - 1] += r_stuck
 
-                # Auto-reset finished envs with heterogeneous 2v2 rotation
+                # Auto-reset finished envs with heterogeneous rotation + procedural/hflip sampling
                 for ei in range(cfg.num_envs):
                     if dones[ei]:
                         ep_done_count += 1
@@ -1337,6 +1384,7 @@ def train_m4(args: argparse.Namespace) -> None:
                         ep_stuck_pen_acc[ei] = 0.0
                         h_state[ei].zero_()
                         opp_h_state[ei].zero_()
+                        env_hflip[ei] = bool(rng.random() < hflip_prob)
                         if league is not None and league.roles[ei] == "frozen":
                             won_pool = int(infos[ei].get("winner", -1)) == int(env_teams[ei])
                             league.record_pool_episode(won=won_pool, snap_idx=league.env_snap_idx[ei])
@@ -1356,9 +1404,14 @@ def train_m4(args: argparse.Namespace) -> None:
                             env_personalities[ei] = int(rng.integers(1, 5))
                         comp_mode = HET_2V2_COMPS[int(rng.integers(0, len(HET_2V2_COMPS)))][0]
                         new_seed = int(rng.integers(1, 2**31 - 1))
+                        next_map_id = (
+                            3
+                            if (procedural_map_prob > 0.0 and float(rng.random()) < procedural_map_prob)
+                            else int(rng.integers(0, 3))
+                        )
                         reset_ob, _ = vec.envs[ei].reset(
                             seed=new_seed,
-                            map_id=int(rng.integers(0, 3)),
+                            map_id=next_map_id,
                             comp_mode=comp_mode,
                             n_per_team=cfg.n_per_team,
                             phase_id=2.0,
@@ -1374,6 +1427,12 @@ def train_m4(args: argparse.Namespace) -> None:
                 last_c_tok = canonicalize_critic_tokens(
                     obs["critic_tokens"], last_c_msk, env_teams
                 )
+                if np.any(env_hflip):
+                    for ei in np.nonzero(env_hflip)[0]:
+                        valid = last_c_msk[ei] > 0.5
+                        last_c_tok[ei, valid, 0] = 1.0 - last_c_tok[ei, valid, 0]
+                        last_c_tok[ei, valid, 2] = -last_c_tok[ei, valid, 2]
+                        last_c_tok[ei, valid, 4] = -last_c_tok[ei, valid, 4]
                 last_val = (
                     trainer.predict_value(
                         torch.as_tensor(last_c_tok, device=device),
@@ -1840,7 +1899,7 @@ def run_batched_two_sided_screen(
                     (obs_list[ei]["self_vec"][: 2 * n_per_team, 11] > 0.5)
                     & (obs_list[ei]["self_vec"][: 2 * n_per_team, 12] < 0.5)
                 )
-                full_act = np.zeros((20, 4), dtype=np.uint8)
+                full_act = np.zeros((int(vec.envs[ei].layout.max_tanks), 4), dtype=np.uint8)
                 full_act[actor_slots[ei]] = act_a[idx]
                 full_act[opp_slots[ei]] = act_o[idx]
                 no, _, d, info = vec.envs[ei].step(full_act, ticks_per_step=6)
@@ -1976,6 +2035,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--auto-rollback-stk", type=float, default=0.15)
     p.add_argument("--max-wall-minutes", type=float, default=0.0)
     p.add_argument("--relay-dir", type=str, default=None)
+    # STEP_16: Horizontal Flip 50% augmentation & Procedural Map (map_id=3) mixing
+    p.add_argument("--hflip-prob", type=float, default=0.5)
+    p.add_argument("--procedural-map-prob", type=float, default=0.0)
     return p.parse_args()
 
 
