@@ -1,0 +1,89 @@
+name: Android Phase 1 Debug APK (arm64-v8a + 16KB ELF)
+
+on:
+  push:
+    branches:
+      - main
+      - 'worker/android-*'
+    paths:
+      - 'android/**'
+      - 'crates/tank_core/**'
+      - 'crates/tank_ffi/**'
+      - 'assets/maps/**'
+      - '.github/workflows/android_apk.yml'
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'crates/tank_core/**'
+      - 'crates/tank_ffi/**'
+      - 'assets/maps/**'
+      - '.github/workflows/android_apk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-android-debug-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK r28
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;28.0.13004108'
+
+      - name: Setup Rust + aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build libtank_ffi.so (arm64-v8a, 16 KB ELF page alignment)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.0.13004108
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          cargo ndk -t arm64-v8a -p 26 -o android/app/src/main/jniLibs build --release -p tank_ffi
+
+      - name: Verify 16 KB ELF LOAD segment alignment (readelf)
+        run: |
+          SO_PATH="android/app/src/main/jniLibs/arm64-v8a/libtank_ffi.so"
+          ls -lh "$SO_PATH"
+          readelf -lW "$SO_PATH" | grep -E "Type|LOAD"
+          BAD=$(readelf -lW "$SO_PATH" | awk '$1=="LOAD" { align=strtonum($NF); if (align < 16384) print $0 }')
+          if [ -n "$BAD" ]; then
+            echo "ERROR: Found LOAD segment with alignment < 16384 bytes:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "16KB_ELF_ALIGNMENT_PASS: All LOAD segments >= 0x4000 (16384 bytes)"
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Assemble Android Debug APK
+        working-directory: android
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK size & upload artifact
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          ls -lh "$APK_PATH"
+        shell: bash
+
+      - name: Upload TankVex Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TankVex-phase1-arm64-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
