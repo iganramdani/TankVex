@@ -20,6 +20,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import math
 import shutil
 import subprocess
@@ -543,6 +544,39 @@ class LeagueLitePool:
         self.env_snap_idx: List[int] = [0] * num_envs
         self.pool_wins = 0
         self.pool_games = 0
+
+    def role_counts(self) -> Tuple[int, int, int]:
+        return (
+            sum(1 for r in self.roles if r == "frozen"),
+            sum(1 for r in self.roles if r == "self"),
+            sum(1 for r in self.roles if r == "rulebot"),
+        )
+
+    def rebalance_roles(self, target_role: str, delta: int = 2, min_per_role: int = 2) -> Tuple[int, int, int]:
+        n = len(self.roles)
+        floor = min(int(min_per_role), max(1, n // 4))
+        counts = {
+            "frozen": sum(1 for r in self.roles if r == "frozen"),
+            "self": sum(1 for r in self.roles if r == "self"),
+            "rulebot": sum(1 for r in self.roles if r == "rulebot"),
+        }
+        if target_role not in counts:
+            return counts["frozen"], counts["self"], counts["rulebot"]
+        others = [r for r in ("frozen", "self", "rulebot") if r != target_role]
+        # Donate from the largest donor(s) above floor
+        for _ in range(int(delta)):
+            donors = [r for r in others if counts[r] > floor]
+            if not donors:
+                break
+            donor = max(donors, key=lambda r: counts[r])
+            counts[donor] -= 1
+            counts[target_role] += 1
+        self.roles = (
+            ["frozen"] * counts["frozen"]
+            + ["self"] * counts["self"]
+            + ["rulebot"] * counts["rulebot"]
+        )
+        return counts["frozen"], counts["self"], counts["rulebot"]
 
     def add_snapshot(self, actor: TankActorNet) -> None:
         snap = TankActorNet(**actor.arch_kwargs()).to(self.device)
@@ -1469,13 +1503,45 @@ def train_m4(args: argparse.Namespace) -> None:
                 screen_records.append(rec_u)
                 if cfg.auto_pilot and int(stats["update_step"]) > cfg.critic_warmup_updates:
                     eval_wr = float(metrics_u["aggregate_win_rate"])
+                    eval_worst_p = float(gate_u["worst_personality_win_rate"])
                     eval_stk = float(audit_u.get("stuck_rate", 0.0))
+                    if league is not None:
+                        eval_m_draw = float(rec_u["mirror_draw"])
+                        eval_vs_u200 = float(rec_u["vs_u200_wr"])
+                        # 3-Gate Composite Health Score (Gate 1 RuleBot + Gate 2 Mirror + Gate 3 Champion)
+                        gate_score = (
+                            0.40 * eval_wr
+                            + 0.25 * eval_worst_p
+                            + 0.15 * (1.0 - eval_m_draw)
+                            + 0.20 * eval_vs_u200
+                        )
+                        # Kompas 3-Gate: shift league env focus toward the weakest active gate
+                        compass_focus = "balanced"
+                        if eval_wr < 0.75 or eval_worst_p < 0.45:
+                            compass_focus = "rulebot"
+                        elif eval_m_draw > 0.20:
+                            compass_focus = "self"
+                        elif eval_vs_u200 < 0.55:
+                            compass_focus = "frozen"
+                        if compass_focus != "balanced":
+                            fc, sc, rc_n = league.rebalance_roles(compass_focus, delta=2, min_per_role=2)
+                        else:
+                            fc, sc, rc_n = league.role_counts()
+                        print(
+                            f"M4_AUTOPILOT_COMPASS step={int(stats['update_step'])} "
+                            f"gate_score={gate_score:.3f} focus={compass_focus} "
+                            f"roles=F:{fc}/S:{sc}/R:{rc_n}",
+                            flush=True,
+                        )
+                    else:
+                        gate_score = eval_wr
+
                     if ap_cooldown > 0:
                         ap_cooldown -= 1
                     catastrophic = (
                         ap_best_anchor_state is not None
                         and (
-                            eval_wr < (ap_best_anchor_wr - float(args.auto_rollback_drop))
+                            gate_score < (ap_best_anchor_wr - float(args.auto_rollback_drop))
                             or eval_stk > float(args.auto_rollback_stk)
                         )
                     )
@@ -1483,7 +1549,7 @@ def train_m4(args: argparse.Namespace) -> None:
                         ap_strikes += 1
                         print(
                             f"M4_AUTOPILOT_STRIKE step={int(stats['update_step'])} "
-                            f"strikes={ap_strikes}/2 wr={eval_wr:.3f} anchor_wr={ap_best_anchor_wr:.3f} "
+                            f"strikes={ap_strikes}/2 score={gate_score:.3f} anchor={ap_best_anchor_wr:.3f} "
                             f"stk={eval_stk:.3f} cooldown={ap_cooldown}",
                             flush=True,
                         )
@@ -1510,15 +1576,15 @@ def train_m4(args: argparse.Namespace) -> None:
                             ap_rollbacks_used += 1
                             print(
                                 f"M4_AUTOPILOT_ROLLBACK step={int(stats['update_step'])} "
-                                f"restored_anchor_wr={ap_best_anchor_wr:.3f} "
+                                f"restored_anchor={ap_best_anchor_wr:.3f} "
                                 f"new_lr={trainer.current_actor_lr:.2e} "
                                 f"rollbacks_used={ap_rollbacks_used}/{int(args.auto_rollback_max)}",
                                 flush=True,
                             )
                     else:
                         ap_strikes = 0
-                        if eval_wr >= ap_best_anchor_wr and eval_stk <= 0.05:
-                            ap_best_anchor_wr = eval_wr
+                        if gate_score >= ap_best_anchor_wr and eval_stk <= 0.05:
+                            ap_best_anchor_wr = gate_score
                             ap_best_anchor_state = _clone_state_cpu(trainer.state_dict())
                 if relay_latest_path is not None:
                     _save_relay_atomic(league)
