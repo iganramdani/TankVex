@@ -10,3 +10,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 tank_core = { path = "../tank_core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

@@ -143,10 +143,58 @@ int32_t tank_env_state_hash(
     uint64_t *out_hash
 );
 
+#define TANK_RENDER_STRIDE 12u
+#define TANK_PROJ_STRIDE 5u
+#define TANK_EVENT_STRIDE 4u
+#define TANK_MAX_RENDER_EVENTS 32u
+
 int32_t tank_env_get_event_counts(
     const TankEnvHandle *handle,
     uint32_t *out_counts,
     size_t out_len
+);
+
+int32_t tank_env_get_map_info(
+    const TankEnvHandle *handle,
+    int32_t *out_width_mm,
+    int32_t *out_height_mm,
+    uint32_t *out_grid_w,
+    uint32_t *out_grid_h
+);
+
+int32_t tank_env_copy_map_cells(
+    const TankEnvHandle *handle,
+    uint8_t *out_cells,
+    size_t out_len
+);
+
+int32_t tank_env_paint_circle(
+    TankEnvHandle *handle,
+    int32_t cx_mm,
+    int32_t cy_mm,
+    int32_t radius_mm,
+    uint8_t flag,
+    uint8_t clear
+);
+
+int32_t tank_env_step_sandbox(
+    TankEnvHandle *handle,
+    uint32_t ticks,
+    uint32_t personality_mode,
+    TankStepInfo *out_info
+);
+
+int32_t tank_env_get_render_state(
+    const TankEnvHandle *handle,
+    float *out_tanks,
+    size_t out_tanks_len,
+    float *out_projs,
+    size_t out_projs_len,
+    uint32_t *out_proj_count,
+    float *out_events,
+    size_t out_events_len,
+    uint32_t *out_event_count,
+    TankStepInfo *out_info
 );
 
 #ifdef __cplusplus

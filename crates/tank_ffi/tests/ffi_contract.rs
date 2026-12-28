@@ -388,3 +388,69 @@ fn ffi_event_counts_accumulate_and_reset() {
         assert_eq!(tank_env_destroy(handle), TANK_OK);
     }
 }
+
+#[test]
+fn ffi_sandbox_render_state_and_paint_circle() {
+    use tank_ffi::{
+        tank_env_copy_map_cells, tank_env_get_map_info, tank_env_get_render_state,
+        tank_env_paint_circle, tank_env_step_sandbox, TANK_EVENT_STRIDE, TANK_MAX_RENDER_EVENTS,
+        TANK_PROJ_STRIDE, TANK_RENDER_STRIDE,
+    };
+    unsafe {
+        let mut handle: *mut TankEnvHandle = ptr::null_mut();
+        assert_eq!(tank_env_create(3, &mut handle), TANK_OK);
+        let mut bufs = OwnedBuffers::new();
+        let mut obs = bufs.obs_mut();
+        let mut info = TankStepInfo::default();
+        assert_eq!(
+            tank_env_reset(handle, 4242, 3, 0, 20, 2.0, 1.0, &mut obs, &mut info),
+            TANK_OK
+        );
+
+        let (mut w_mm, mut h_mm, mut gw, mut gh) = (0i32, 0i32, 0u32, 0u32);
+        assert_eq!(
+            tank_env_get_map_info(handle, &mut w_mm, &mut h_mm, &mut gw, &mut gh),
+            TANK_OK
+        );
+        assert_eq!((w_mm, h_mm, gw, gh), (1_500_000, 1_500_000, 300, 300));
+
+        // Paint forest (flag=4) at (750_000, 750_000) radius 25_000 and verify map cell copy
+        assert_eq!(
+            tank_env_paint_circle(handle, 750_000, 750_000, 25_000, 4, 0),
+            TANK_OK
+        );
+        let mut cells = vec![0u8; (gw * gh) as usize];
+        assert_eq!(
+            tank_env_copy_map_cells(handle, cells.as_mut_ptr(), cells.len()),
+            TANK_OK
+        );
+        assert_ne!(cells[150 * 300 + 150] & 4, 0);
+
+        // Step sandbox 60 ticks and fetch Zero-GC render state
+        assert_eq!(tank_env_step_sandbox(handle, 60, 0, &mut info), TANK_OK);
+        assert_eq!(info.tick, 60);
+        assert_eq!(info.active_tanks, 40);
+
+        let mut tanks = vec![0.0f32; 40 * TANK_RENDER_STRIDE];
+        let mut projs = vec![0.0f32; 128 * TANK_PROJ_STRIDE];
+        let mut events = vec![0.0f32; TANK_MAX_RENDER_EVENTS * TANK_EVENT_STRIDE];
+        let (mut proj_cnt, mut ev_cnt) = (0u32, 0u32);
+        assert_eq!(
+            tank_env_get_render_state(
+                handle,
+                tanks.as_mut_ptr(),
+                tanks.len(),
+                projs.as_mut_ptr(),
+                projs.len(),
+                &mut proj_cnt,
+                events.as_mut_ptr(),
+                events.len(),
+                &mut ev_cnt,
+                &mut info,
+            ),
+            TANK_OK
+        );
+        assert!(tanks[0] > 0.0 && tanks[1] > 0.0);
+        assert_eq!(tank_env_destroy(handle), TANK_OK);
+    }
+}

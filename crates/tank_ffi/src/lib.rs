@@ -19,6 +19,9 @@ use tank_core::reward::{hp_delta_reward, FF_SAFETY_CAP, REWARD_ELIM_WIN};
 use tank_core::rule_bot::{decide_action, RuleBotPersonality};
 use tank_core::state::{WorldState, MAX_TANKS};
 
+#[cfg(target_os = "android")]
+mod jni_bridge;
+
 pub const TANK_FFI_ABI_VERSION: u32 = 1;
 pub const TANK_OBS_SCHEMA_VERSION: u32 = 13;
 pub const TANK_DECISION_INTERVAL_TICKS: u32 = 6;
@@ -27,6 +30,10 @@ pub const TANK_CRITIC_TOKEN_DIM: usize = 20;
 pub const TANK_ACTION_DIM: usize = 4;
 pub const TANK_ACTION_MASK_DIM: usize = 26;
 pub const TANK_EVENT_KIND_COUNT: usize = 14;
+pub const TANK_RENDER_STRIDE: usize = 12;
+pub const TANK_PROJ_STRIDE: usize = 5;
+pub const TANK_EVENT_STRIDE: usize = 4;
+pub const TANK_MAX_RENDER_EVENTS: usize = 32;
 
 pub const TANK_OK: i32 = 0;
 pub const TANK_ERR_NULL_PTR: i32 = -1;
@@ -108,17 +115,19 @@ pub struct TankRewardBuffers {
 }
 
 pub struct TankEnvHandle {
-    maps: [MapGrid; 4],
-    active_map_idx: usize,
-    state: WorldState,
-    phase_id: f32,
-    ff_weight: f32,
-    team_init_hp: [i32; 2],
-    team_ff_acc: [f32; 2],
-    win_awarded: bool,
-    obs_scratch: TankObservation,
-    actions_scratch: [TankAction; MAX_TANKS],
-    event_counts: [u32; TANK_EVENT_KIND_COUNT],
+    pub(crate) maps: [MapGrid; 4],
+    pub(crate) active_map_idx: usize,
+    pub(crate) state: WorldState,
+    pub(crate) phase_id: f32,
+    pub(crate) ff_weight: f32,
+    pub(crate) team_init_hp: [i32; 2],
+    pub(crate) team_ff_acc: [f32; 2],
+    pub(crate) win_awarded: bool,
+    pub(crate) obs_scratch: TankObservation,
+    pub(crate) actions_scratch: [TankAction; MAX_TANKS],
+    pub(crate) event_counts: [u32; TANK_EVENT_KIND_COUNT],
+    pub(crate) recent_events: [(u8, i32, i32, u8); TANK_MAX_RENDER_EVENTS],
+    pub(crate) recent_event_count: usize,
 }
 
 fn fire_reason_to_u8(r: FireMaskReason) -> u8 {
@@ -492,6 +501,8 @@ pub unsafe extern "C" fn tank_env_create(map_id: u32, out_handle: *mut *mut Tank
             obs_scratch: TankObservation::default(),
             actions_scratch: [TankAction::default(); MAX_TANKS],
             event_counts: [0; TANK_EVENT_KIND_COUNT],
+            recent_events: [(0, 0, 0, 0); TANK_MAX_RENDER_EVENTS],
+            recent_event_count: 0,
         });
         *out_handle = Box::into_raw(handle);
         TANK_OK
@@ -554,6 +565,7 @@ pub unsafe extern "C" fn tank_env_reset(
         env.team_ff_acc = [0.0, 0.0];
         env.win_awarded = false;
         env.event_counts = [0; TANK_EVENT_KIND_COUNT];
+        env.recent_event_count = 0;
 
         let mut state = WorldState::new(seed);
         env.maps[env.active_map_idx].spawn_teams(&mut state, n_per_team as usize, |i| {
@@ -811,6 +823,281 @@ pub unsafe extern "C" fn tank_env_get_event_counts(
         let env = &*handle;
         let dst = slice::from_raw_parts_mut(out_counts, TANK_EVENT_KIND_COUNT);
         dst.copy_from_slice(&env.event_counts);
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+fn record_render_events(env: &mut TankEnvHandle) {
+    for ev in env.state.events.as_slice() {
+        let ek = ev.kind as usize;
+        if ek < TANK_EVENT_KIND_COUNT {
+            env.event_counts[ek] = env.event_counts[ek].saturating_add(1);
+        }
+        let interesting = matches!(
+            ev.kind,
+            EventKind::Ricochet
+                | EventKind::NonPenetration
+                | EventKind::Penetration
+                | EventKind::FlankHit
+                | EventKind::TankDestroyed
+                | EventKind::AmmoRackDetonation
+                | EventKind::FireStart
+                | EventKind::FireBurnout
+                | EventKind::CrewKo
+        );
+        if interesting && env.recent_event_count < TANK_MAX_RENDER_EVENTS {
+            let tid = ev.target_id as usize;
+            if tid < env.state.active_tanks {
+                env.recent_events[env.recent_event_count] = (
+                    ev.kind as u8,
+                    env.state.x_mm[tid],
+                    env.state.y_mm[tid],
+                    ev.target_id,
+                );
+                env.recent_event_count += 1;
+            }
+        }
+    }
+}
+
+/// Returns active map dimensions (`width_mm`, `height_mm`, `grid_w`, `grid_h`).
+///
+/// # Safety
+/// All pointers must be valid and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn tank_env_get_map_info(
+    handle: *const TankEnvHandle,
+    out_width_mm: *mut i32,
+    out_height_mm: *mut i32,
+    out_grid_w: *mut u32,
+    out_grid_h: *mut u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || out_width_mm.is_null()
+            || out_height_mm.is_null()
+            || out_grid_w.is_null()
+            || out_grid_h.is_null()
+        {
+            return TANK_ERR_NULL_PTR;
+        }
+        let map = &(*handle).maps[(*handle).active_map_idx];
+        *out_width_mm = map.width_mm;
+        *out_height_mm = map.height_mm;
+        *out_grid_w = map.grid_w as u32;
+        *out_grid_h = map.grid_h as u32;
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Copies the active map's terrain cell bitmask bytes into `out_cells`.
+///
+/// # Safety
+/// `handle` and `out_cells` must be valid pointers with `out_len >= grid_w * grid_h`.
+#[no_mangle]
+pub unsafe extern "C" fn tank_env_copy_map_cells(
+    handle: *const TankEnvHandle,
+    out_cells: *mut u8,
+    out_len: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_cells.is_null() {
+            return TANK_ERR_NULL_PTR;
+        }
+        let map = &(*handle).maps[(*handle).active_map_idx];
+        if out_len < map.cells.len() {
+            return TANK_ERR_BUFFER_TOO_SMALL;
+        }
+        let dst = slice::from_raw_parts_mut(out_cells, map.cells.len());
+        dst.copy_from_slice(&map.cells);
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Paints or clears a circular terrain brush directly on the active `MapGrid` (Zero-GC).
+///
+/// # Safety
+/// `handle` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn tank_env_paint_circle(
+    handle: *mut TankEnvHandle,
+    cx_mm: i32,
+    cy_mm: i32,
+    radius_mm: i32,
+    flag: u8,
+    clear: u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return TANK_ERR_NULL_PTR;
+        }
+        let env = &mut *handle;
+        let idx = env.active_map_idx;
+        env.maps[idx].paint_circle_mm(cx_mm, cy_mm, radius_mm, flag, clear != 0);
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Advances the sandbox simulation by `ticks` 30 Hz ticks using built-in 5 Hz RuleBot AI.
+///
+/// # Safety
+/// `handle` and `out_info` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn tank_env_step_sandbox(
+    handle: *mut TankEnvHandle,
+    ticks: u32,
+    personality_mode: u32,
+    out_info: *mut TankStepInfo,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_info.is_null() {
+            return TANK_ERR_NULL_PTR;
+        }
+        if ticks == 0 || ticks > 60 {
+            return TANK_ERR_INVALID_ARG;
+        }
+        let env = &mut *handle;
+        env.recent_event_count = 0;
+        let active = env.state.active_tanks.min(MAX_TANKS);
+        if evaluate_match_status(&env.state).0 == 0 {
+            for _ in 0..ticks {
+                if env.state.tick.is_multiple_of(TANK_DECISION_INTERVAL_TICKS) {
+                    let map = &env.maps[env.active_map_idx];
+                    for i in 0..active {
+                        let p = match personality_mode {
+                            0 => RuleBotPersonality::ALL[(i / 2) % 4],
+                            1 => RuleBotPersonality::Brawler,
+                            2 => RuleBotPersonality::Flanker,
+                            3 => RuleBotPersonality::Defensive,
+                            _ => RuleBotPersonality::SniperOverwatch,
+                        };
+                        env.actions_scratch[i] = decide_action(&env.state, map, i, p);
+                    }
+                }
+                let map = &env.maps[env.active_map_idx];
+                step_world(&mut env.state, map, &env.actions_scratch[..active]);
+                record_render_events(env);
+                if evaluate_match_status(&env.state).0 != 0 {
+                    break;
+                }
+            }
+        }
+        let (done, winner, t0, t1) = evaluate_match_status(&env.state);
+        *out_info = TankStepInfo {
+            tick: env.state.tick,
+            active_tanks: env.state.active_tanks as u32,
+            done,
+            winner,
+            team0_alive: t0,
+            team1_alive: t1,
+            _pad: 0,
+            state_hash: env.state.state_hash(),
+        };
+        TANK_OK
+    }))
+    .unwrap_or(TANK_ERR_PANIC)
+}
+
+/// Exports flat Zero-GC render state for tanks, active projectiles, and recent combat events.
+///
+/// # Safety
+/// All pointers must be valid and sized for `MAX_TANKS * TANK_RENDER_STRIDE`,
+/// `MAX_PROJECTILES * TANK_PROJ_STRIDE`, and `TANK_MAX_RENDER_EVENTS * TANK_EVENT_STRIDE`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tank_env_get_render_state(
+    handle: *const TankEnvHandle,
+    out_tanks: *mut f32,
+    out_tanks_len: usize,
+    out_projs: *mut f32,
+    out_projs_len: usize,
+    out_proj_count: *mut u32,
+    out_events: *mut f32,
+    out_events_len: usize,
+    out_event_count: *mut u32,
+    out_info: *mut TankStepInfo,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null()
+            || out_tanks.is_null()
+            || out_projs.is_null()
+            || out_proj_count.is_null()
+            || out_events.is_null()
+            || out_event_count.is_null()
+            || out_info.is_null()
+        {
+            return TANK_ERR_NULL_PTR;
+        }
+        let env = &*handle;
+        let active = env.state.active_tanks.min(MAX_TANKS);
+        if out_tanks_len < active * TANK_RENDER_STRIDE {
+            return TANK_ERR_BUFFER_TOO_SMALL;
+        }
+        let brads_to_rad = core::f32::consts::TAU / 65_536.0;
+        let t_dst = slice::from_raw_parts_mut(out_tanks, active * TANK_RENDER_STRIDE);
+        for i in 0..active {
+            let base = i * TANK_RENDER_STRIDE;
+            t_dst[base] = env.state.x_mm[i] as f32;
+            t_dst[base + 1] = env.state.y_mm[i] as f32;
+            t_dst[base + 2] = (env.state.hull_brads[i] as f32) * brads_to_rad;
+            t_dst[base + 3] = (env.state.turret_brads[i] as f32) * brads_to_rad;
+            t_dst[base + 4] = (env.state.team[i] & 1) as f32;
+            t_dst[base + 5] = if env.state.alive[i] { 1.0 } else { 0.0 };
+            t_dst[base + 6] = if env.state.disabled[i] { 1.0 } else { 0.0 };
+            t_dst[base + 7] = (env.state.class[i] as u8) as f32;
+            t_dst[base + 8] = env.state.speed_mm_s[i] as f32;
+            t_dst[base + 9] = if env.state.fired_this_tick[i] {
+                1.0
+            } else {
+                0.0
+            };
+            t_dst[base + 10] = (env.state.fire_ticks[i] + env.state.burnout_ticks[i]) as f32;
+            t_dst[base + 11] = env.state.hp[i] as f32;
+        }
+
+        let max_projs = out_projs_len / TANK_PROJ_STRIDE;
+        let p_dst = slice::from_raw_parts_mut(out_projs, max_projs * TANK_PROJ_STRIDE);
+        let mut p_cnt = 0usize;
+        for p in &env.state.projectiles {
+            if !p.active || p_cnt >= max_projs {
+                continue;
+            }
+            let base = p_cnt * TANK_PROJ_STRIDE;
+            p_dst[base] = (p.x_um / 1_000) as f32;
+            p_dst[base + 1] = (p.y_um / 1_000) as f32;
+            p_dst[base + 2] = (p.heading_brads as f32) * brads_to_rad;
+            p_dst[base + 3] = (p.team & 1) as f32;
+            p_dst[base + 4] = (p.class as u8) as f32;
+            p_cnt += 1;
+        }
+        *out_proj_count = p_cnt as u32;
+
+        let max_ev = (out_events_len / TANK_EVENT_STRIDE).min(env.recent_event_count);
+        let e_dst = slice::from_raw_parts_mut(out_events, max_ev * TANK_EVENT_STRIDE);
+        for (i, &(kind, ex, ey, tid)) in env.recent_events.iter().enumerate().take(max_ev) {
+            let base = i * TANK_EVENT_STRIDE;
+            e_dst[base] = kind as f32;
+            e_dst[base + 1] = ex as f32;
+            e_dst[base + 2] = ey as f32;
+            e_dst[base + 3] = tid as f32;
+        }
+        *out_event_count = max_ev as u32;
+
+        let (done, winner, t0, t1) = evaluate_match_status(&env.state);
+        *out_info = TankStepInfo {
+            tick: env.state.tick,
+            active_tanks: active as u32,
+            done,
+            winner,
+            team0_alive: t0,
+            team1_alive: t1,
+            _pad: 0,
+            state_hash: env.state.state_hash(),
+        };
         TANK_OK
     }))
     .unwrap_or(TANK_ERR_PANIC)
